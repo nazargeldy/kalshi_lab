@@ -96,7 +96,19 @@ BASELINE_MIN_TRADES = 8
 # periods: -13.4% (n=77, since 9/27) and -14.0% (n=71, 8/23-9/26) net ROI per
 # trade, and weather was 75% of all alerts since the reset - it crowded out
 # everything else under the daily cap.
-BLOCKED_CATEGORIES = {"Sports", "Entertainment", "Mentions", "Climate and Weather"}
+#
+# 2026-11-29: Crypto blocked by category. rules.is_crypto only knows ticker
+# prefixes, so new coins slipped through (KXHYPED, Hyperliquid daily price,
+# alerted twice). The rule was always meant to cover every coin-price market.
+BLOCKED_CATEGORIES = {"Sports", "Entertainment", "Mentions", "Climate and Weather", "Crypto"}
+
+# 2026-11-29: YES side blocked; only NO alerts are sent. YES lost in all three
+# independent samples we have:
+#   live Aug 23-Sep 26      n=189   -15.5% per trade
+#   live Oct 11-Nov 29      n= 49   -14.6%   (NO: n=67, +11.6%)
+#   1-year full-tape replay n=3,894  -6.7%, CI [-9.5%, -3.6%], both half-years
+# The -8 YES penalty in the score only made YES rarer, not better.
+ALLOW_YES = False
 
 # Backstop for when the category lookup fails. Series prefixes seen in live alerts.
 WEATHER_PREFIXES = ("KXHIGH", "KXLOW", "KXTEMP", "KXRAIN", "KXSNOW", "KXWIND")
@@ -580,6 +592,8 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD):
             why = rules.reject_reason(tk, meta.get("title"), side_dir, entry_c,
                                       eff_close, now_iso,
                                       prior_event_alerts(con, dk))
+            if not why and side_dir == "YES" and not ALLOW_YES:
+                why = "YES side blocked"
             if why:
                 print("  RULE skip ({}): {} {}@{}c".format(why, meta["title"][:40],
                                                           side_dir, entry_c))
