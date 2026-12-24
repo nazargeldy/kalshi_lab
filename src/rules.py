@@ -52,6 +52,19 @@ MAX_DAYS_TO_CLOSE = 30
 # this many hours of the last alert on that event.
 EVENT_REENTRY_HOURS = 24
 
+# 2026-12-24: no alerts on stock-index, metal and oil ladders in their last two
+# hours. Not because they lose (a year of trades says break-even: n=2,384,
+# +1.3% per bet, CI [-5%, +8%]) but because nobody can act on a Telegram message
+# that fast, and at ~11 a day they would use up DAILY_CAP on their own.
+FAST_FEED_CATEGORIES = {"Financials", "Commodities"}
+FAST_FEED_MIN_HOURS = 2
+
+# The alert price used to be the trade that set the alert off. A buyer pays the
+# asking price, on average 1.6c more in the slower markets, so the old record
+# flattered itself. Entries are now booked at the ask, and skipped once it has
+# run away.
+MAX_CHASE_CENTS = 3
+
 # Signal validation gate. The paper account opens NO new positions until the
 # filtered signal, measured forward from POLICY_FROM, has this many settled
 # alerts AND beats the market-implied win rate by at least the fee hurdle.
@@ -105,6 +118,44 @@ def is_earnings_mention(ticker, title=""):
         return True
     tl = (title or "").lower()
     return "earning" in tl and ("call" in tl or "mention" in tl)
+
+
+def fast_feed_reason(category, hours_left):
+    if (category in FAST_FEED_CATEGORIES and hours_left is not None
+            and hours_left <= FAST_FEED_MIN_HOURS):
+        return "price-feed market in its last {}h".format(FAST_FEED_MIN_HOURS)
+    return None
+
+
+def chase_reason(signal_c, ask_c):
+    if ask_c is None:
+        return "nobody selling"
+    if ask_c - signal_c > MAX_CHASE_CENTS:
+        return "asking price ran {}c past the trade".format(ask_c - signal_c)
+    return None
+
+
+# Bets that win and lose together. Capping one event is not enough: six gas-price
+# events in a week are one bet on gas prices.
+FAMILIES = (
+    ("fuel prices", ("GAS", "DIESEL")),
+    ("inflation", ("CPI", "PCE", "PPI", "INFLATION")),
+    ("Fed", ("FED", "FOMC", "RATECUT", "RATEHIKE")),
+    ("jobs", ("PAYROLL", "JOBLESS", "CLAIMS", "KXU3", "STATU3", "ADP", "UNEMP", "JOLTS")),
+    ("oil", ("WTI", "BRENT", "OIL")),
+    ("metals", ("GOLD", "SILVER", "COPPER", "PLATINUM")),
+    ("stocks", ("INX", "NASDAQ", "NDX", "SPX", "DJI")),
+    ("AI models", ("LLM", "GPT", "CLAUDE", "GEMINI", "GROK", "TOPMODEL", "CODINGMODEL",
+                   "MATHAI", "TECHRANK")),
+)
+
+
+def family(ticker):
+    s = series_of(ticker)
+    for name, keys in FAMILIES:
+        if any(k in s for k in keys):
+            return name
+    return s
 
 
 def reject_reason(ticker, title, side, entry_c, close_ts, at_ts, prior_event_alerts):

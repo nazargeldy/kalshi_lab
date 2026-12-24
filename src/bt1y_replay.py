@@ -37,6 +37,7 @@ from datetime import datetime, timezone, timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rules  # noqa: E402
 import monitor_kalshi as M  # noqa: E402
+import feed  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.getenv("BT1Y_DB") or os.path.join(ROOT, "data", "bt1y.db")
@@ -114,6 +115,15 @@ class FastScorer:
         return (min(raw, 45) if hits < 2 else raw), hits, side
 
 
+def orders(con, tk):
+    """The market's tape as the live monitor sees it: one row per order
+    (feed.merge). Candidates stored before 2026-12-24 were scored trade by trade;
+    clear `cands` and `cand_done` before replaying an old database."""
+    return feed.merge((ts, price, size, bool(ty), None) for ts, price, size, ty in con.execute(
+        "SELECT ts, price, size, taker_yes FROM trades WHERE ticker=?", (tk,))
+        if size > 0 and 0 < price < 1)
+
+
 def verify(limit=40):
     con = sqlite3.connect(DB, timeout=300)
     tks = [r[0] for r in con.execute("SELECT ticker FROM markets WHERE tape_done=1 AND n_trades>0 "
@@ -121,10 +131,7 @@ def verify(limit=40):
     bad = tot = 0
     for tk in tks:
         b, f = M.Baselines(), FastScorer()
-        for ts, price, size, ty in con.execute(
-                "SELECT ts, price, size, taker_yes FROM trades WHERE ticker=? ORDER BY ts", (tk,)):
-            if size <= 0 or not (0 < price < 1):
-                continue
+        for ts, price, size, ty, _ in orders(con, tk):
             b.add(tk, size, ts, price, bool(ty))
             s1, _, h1 = b.score(tk, size, price, None)
             sd1 = "YES" if sum(b.flow[tk]) > 0 else "NO"
@@ -181,10 +188,7 @@ def candidates():
             eff, em = effective_close(mk)
             ct = pts(eff).timestamp() if eff else None
             fs = FastScorer()
-            for ts, price, size, ty in con.execute(
-                    "SELECT ts, price, size, taker_yes FROM trades WHERE ticker=? ORDER BY ts", (tk,)):
-                if size <= 0 or not (0 < price < 1):
-                    continue
+            for ts, price, size, ty, _ in orders(con, tk):
                 score, hits, side = fs.add_and_score(size, ts, price, bool(ty))
                 htc = (ct - ts) / 3600.0 if ct else None
                 if htc is not None and htc < 0:

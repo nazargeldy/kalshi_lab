@@ -4,7 +4,45 @@ Order-flow monitoring, paper trading, and honest backtesting for **Kalshi**
 prediction markets. Live on an Oracle VM as the `kalshi-lab` systemd service,
 alerts via Telegram, paper account published as a GitHub Pages dashboard.
 
-## Status (2026-09-13): the signal was measured and it carries no information
+## Status (2026-12-24): the monitor was seeing 3% of the market
+
+**The bug.** Every poll asked Kalshi for "the latest 200 trades". The market
+prints 10,000-14,000 trades a minute, so that was about 1.4 seconds out of every
+30. Replaying 9,000 markets both ways, the full feed raised a NO signal in 1,063,
+the keyhole feed in 55, and only 13 of those matched a real signal. Live alerts up
+to this date were mostly noise, and the strategy that was backtested is not the
+one that ran.
+
+**The fix** (`src/feed.py`): read every trade since the last poll, load each
+market's real history before scoring it, and count one order as one trade. An
+order that eats through the book prints as many trades with one timestamp (36% of
+all trades), in no fixed order, and the score depended on that order. Replaying
+four recorded weeks through the live loop now gives the backtest's alerts exactly
+(87 of 87, same prices).
+
+**Does the real signal make money? No, it breaks even.** NO alerts, score 65+, at
+the next price somebody really paid, after fees:
+
+| period | bets | per bet | 95% CI |
+|---|---|---|---|
+| Dec 2025 - May 2026 | 438 | -2.2% | [-12%, +7%] |
+| Jun - Nov 2026 | 1,075 | +1.3% | [-7%, +10%] |
+| whole year | 1,513 | +0.3% | [-6%, +7%] |
+| Nov 26 - Dec 24, unseen (economics, politics, science/tech only) | 86 | -8.4% | [-32%, +14%] |
+
+Also tried, and not reliable on later data: betting only on some market types,
+resting orders instead of buying, buying NO at 80-97c, earnings-call word base
+rates, a model trained on 450,000 moments, and arbitrage inside events.
+
+**Paper account.** Raising the stake to 5% on Nov 17 was sized for an edge that was
+luck, and cost about half of the loss: the same alerts at the old size end at $773,
+not $515. From 2026-12-24 (`RISK_TS` in `src/paper_trader.py`): 1% per bet, at most
+half the account in open bets, at most 5% on bets that move together, and a stop
+once these bets are down 15%. Entries are booked at the asking price. The dashboard
+now leads with the win rate next to the win rate needed to break even; no stake
+goes up until the first stays above the second over a few hundred settled bets.
+
+## Earlier status (2026-09-13): the signal was measured and it carries no information
 
 This project set out to find an edge in "unusual trade activity" on Kalshi —
 size shocks, frequency bursts, one-sided taker flow, price momentum. It built a
@@ -83,7 +121,8 @@ weather markets vs. NWS forecast probabilities. Same validation bar applies.
 ## Layout
 
 ```
-src/monitor_kalshi.py     live monitor: polls trades, scores, filters, alerts, writes SQLite
+src/monitor_kalshi.py     live monitor: scores, filters, alerts, writes SQLite
+src/feed.py               every trade since the last poll, merged into orders, with market history
 src/paper_trader.py       $1,000 paper account replayed from the alert table; renders docs/index.html
 src/rules.py              policy v2 entry rules + validation gate, shared by monitor and paper trader
 src/notifier.py           Telegram delivery (bot token only, never a user account)
@@ -96,6 +135,8 @@ src/category_analysis.py  joins Kalshi's own event category onto alerts
 src/fetch_tape.py         pulls the real post-alert trade tape for every settled alert
 src/maker_backtest.py     maker-side simulation with a strict fill rule + blind validation
 src/event_study.py        price path after alert; momentum-confirmation test
+src/bt1y_fetch.py         one year of settled markets and their full trade tapes
+src/bt1y_replay.py        replays that tape through the live scorer and rules
 
 src/fetch_history.py      historical market fetch (pre-live research)
 src/fetch_by_series.py    series-driven fetch, skips KXMVE auto-generated junk
@@ -164,9 +205,8 @@ python src/event_study.py
 
 - VM service: `kalshi-lab` (the older `kalshi-monitor` unit is the retired
   Polymarket-era codebase — stopped and disabled, do not start it).
-- SQLite is in WAL mode; run `PRAGMA wal_checkpoint(TRUNCATE)` before copying
-  the DB off the box.
-- Daily alert cap is 8; threshold 60 (was 75 while time-to-close still added
-  up to +18; it is now context only, so 60 is the same bar for every
-  category). The threshold is deliberately *not* raised: the score is
+- SQLite is in WAL mode: most of the data can sit in the `-wal` file, so never
+  copy only the `.db`. Back up with SQLite's backup API.
+- Daily alert cap is 10; threshold 65 (raised from 60 on 2026-11-26). Expect about
+  5 alerts a day. The threshold is deliberately *not* raised: the score is
   anti-predictive, so the lowest passing band is the best one.

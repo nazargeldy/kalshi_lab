@@ -1,8 +1,8 @@
 """
 Kalshi paper-trading account + dashboard.
 
-Funded with $1,000. For every Kalshi alert it opens a simulated position sized
-by confidence, and settles when the real market settles.
+Funded with $1,000. It opens a small simulated position on every alert and
+settles when the real market settles.
 
 Design decisions carried over from the previous project's failures:
   - CASH ACCOUNTING: money leaves cash when a bet opens, so exposure can never
@@ -13,6 +13,8 @@ Design decisions carried over from the previous project's failures:
   - SIGNAL WIN RATE reported alongside account return, so a cash-constrained
     account can't flatter the underlying strategy (or vice versa).
   - Fees modelled with Kalshi's real formula.
+  - BRAKES (2026-12-24): small flat bets, half the account always kept out of
+    the market, a cap on bets that win and lose together, and a stop.
 
 Run:
   python src/paper_trader.py --report
@@ -23,8 +25,11 @@ import math
 import os
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rules
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(ROOT, "data", "kalshi_alerts.db")
@@ -73,6 +78,26 @@ SIZING = [(0, FLAT_STAKE_PCT)]
 STAKE_CHANGE_TS = "2026-11-17T02:45:00+00:00"
 NEW_STAKE_PCT = 0.05
 
+# 2026-12-24: that raise was a mistake. The +5.1% edge it was sized for was luck
+# on 88 trades. Replaying the same alerts with the old stake ends at $773, with
+# the 5% stake at $515, so the raise itself cost about half of the loss, and
+# nothing stopped the account from sitting 98% in open bets. From RISK_TS on:
+#   - 1% of the account per bet
+#   - never more than half the account in open bets
+#   - never more than 5% on bets that win and lose together (rules.FAMILIES)
+#   - once these bets are down 15% of the account from their best point, betting
+#     stops and stays stopped until a person changes something. Alerts go on.
+# Small on purpose: replayed over a year, these alerts break even (n=1,513, +0.3%
+# per bet, CI [-6%, +7%]) and no market type is reliably better than another.
+# Raise nothing until "won" stays above "needed" over a few hundred settled bets.
+# Everything before RISK_TS keeps the decisions and results it already had; the
+# bets open at that moment settle normally.
+RISK_TS = "2026-12-24T18:20:00+00:00"
+RISK_STAKE_PCT = 0.01
+MAX_DEPLOYED_PCT = 0.50
+FAMILY_CAP_PCT = 0.05
+STOP_LOSS_PCT = 0.15
+
 
 def fee_cents(contracts, price_cents):
     if not APPLY_FEES:
@@ -92,11 +117,28 @@ def fmt(c):
     return "${:,.2f}".format(c / 100.0)
 
 
+def measure(settled):
+    """Did these alerts win more often than their prices needed them to?
+    settled: [(entry_cents, won)]. `needed` is the win rate that only just pays
+    back the price plus Kalshi's fee."""
+    n = len(settled)
+    if not n:
+        return {"n": 0, "wins": 0, "won": 0.0, "needed": 0.0, "roi": 0.0}
+    prices = [(e / 100.0, w) for e, w in settled]
+    return {"n": n, "wins": sum(1 for _, w in prices if w),
+            "won": sum(1 for _, w in prices if w) / n,
+            "needed": sum(p + 0.07 * p * (1 - p) for p, _ in prices) / n,
+            "roi": sum((1 / p if w else 0) - 1 - 0.07 * (1 - p) for p, w in prices) / n}
+
+
 def build(starting_cents=None, label=None):
     con = sqlite3.connect(DB, timeout=30)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(alerts)")}
     rows = con.execute(
         "SELECT id, ts, ticker, event_ticker, title, side, entry_cents, score, "
-        "reasons, link, result FROM alerts ORDER BY ts ASC").fetchall()
+        "reasons, link, result, settled_ts, {} FROM alerts ORDER BY ts ASC".format(
+            "category" if "category" in cols else "NULL")).fetchall()
+    con.close()
 
     start = starting_cents or STARTING_CENTS
     cash = start
@@ -111,7 +153,33 @@ def build(starting_cents=None, label=None):
     def open_cost():
         return sum(p["stake"] for p in open_pos)
 
-    for (aid, ts, ticker, ev, title, side, entry_c, score, reasons, link, result) in rows:
+    def settle(rec, result, at, floor=None):
+        nonlocal cash, wins, losses, peak, max_dd
+        if result == "WIN":
+            payout = round(rec["contracts"] * 100)
+            cash += payout - rec["fee"]
+            pnl = payout - rec["stake"] - rec["fee"]
+            wins += 1
+        else:
+            cash -= rec["fee"]
+            pnl = -rec["stake"] - rec["fee"]
+            losses += 1
+        if floor is not None:
+            cash = max(cash, floor)
+        equity = cash + open_cost()
+        peak = max(peak, equity)
+        if peak:
+            max_dd = max(max_dd, (peak - equity) / peak)
+        rec.update({"result": result, "pnl": pnl, "equity": equity})
+        closed.append(rec)
+        curve.append((at, equity))
+        return pnl
+
+    # --- Before RISK_TS: exactly the old rules, frozen as they stood then -----
+    for (aid, ts, ticker, ev, title, side, entry_c, score, reasons, link, result,
+         settled_ts, _) in rows:
+        if ts >= RISK_TS:
+            break
         if entry_c is None or not (1 <= entry_c <= 99):
             continue
         equity = cash + open_cost()
@@ -131,42 +199,78 @@ def build(starting_cents=None, label=None):
             continue
 
         contracts = stake / entry_c
-        fee = fee_cents(contracts, entry_c)
         rec = {"id": aid, "ts": ts, "ticker": ticker, "event": ev_key, "title": title,
                "side": side, "entry": entry_c, "score": score or 0,
-               "stake": stake, "contracts": contracts, "fee": fee, "link": link}
-
-        if result not in ("WIN", "LOSS"):
-            cash -= stake
-            event_exposure[ev_key] += stake
-            open_pos.append(rec)
-            continue
+               "stake": stake, "contracts": contracts, "fee": fee_cents(contracts, entry_c),
+               "link": link, "new": False}
 
         cash -= stake
-        if result == "WIN":
-            payout = round(contracts * 100)
-            cash += payout - fee
-            pnl = payout - stake - fee
-            wins += 1
+        if result in ("WIN", "LOSS") and (settled_ts or "") < RISK_TS:
+            settle(rec, result, ts, floor=0)
         else:
-            cash -= fee
-            pnl = -stake - fee
-            losses += 1
-        if cash < 0:
-            cash = 0
+            event_exposure[ev_key] += stake
+            open_pos.append(rec)
+
+    # --- From RISK_TS on: every event in the order it really happened, so a bet
+    #     is only ever decided on what was known at that moment ----------------
+    outcome = {r[0]: (r[11], r[10]) for r in rows if r[10] in ("WIN", "LOSS")}
+    at_cutoff = cash + open_cost()
+    new_pnl = new_peak = 0
+    stopped = None
+    decision = {}
+
+    def settle_until(ts):
+        nonlocal new_pnl, new_peak, stopped
+        due = sorted((outcome[p["id"]][0] or "", p["id"]) for p in open_pos if p["id"] in outcome)
+        for at, aid in due:
+            if ts is not None and at > ts:
+                break
+            rec = next(p for p in open_pos if p["id"] == aid)
+            open_pos.remove(rec)
+            pnl = settle(rec, outcome[aid][1], at)
+            if rec["new"]:
+                new_pnl += pnl
+                new_peak = max(new_peak, new_pnl)
+                if not stopped and new_peak - new_pnl >= STOP_LOSS_PCT * at_cutoff:
+                    stopped = at
+
+    for (aid, ts, ticker, ev, title, side, entry_c, score, reasons, link, result,
+         settled_ts, _) in rows:
+        if ts < RISK_TS or entry_c is None or not (1 <= entry_c <= 99):
+            continue
+        settle_until(ts)
         equity = cash + open_cost()
-        peak = max(peak, equity)
-        if peak:
-            max_dd = max(max_dd, (peak - equity) / peak)
-        rec.update({"result": result, "pnl": pnl, "equity": equity})
-        closed.append(rec)
-        curve.append((ts, equity))
+        stake = round(RISK_STAKE_PCT * equity)
+        fam = rules.family(ticker)
+        on_family = sum(p["stake"] for p in open_pos if rules.family(p["ticker"]) == fam)
+        if stopped:
+            decision[aid] = "betting is stopped"
+        elif open_cost() + stake > MAX_DEPLOYED_PCT * equity:
+            decision[aid] = "half the account is already in open bets"
+        elif on_family + stake > FAMILY_CAP_PCT * equity:
+            decision[aid] = "enough riding on {} already".format(fam)
+        elif stake < 1 or cash < stake:
+            decision[aid] = "no free cash"
+        else:
+            contracts = stake / entry_c
+            cash -= stake
+            open_pos.append({
+                "id": aid, "ts": ts, "ticker": ticker, "event": ev or ticker, "title": title,
+                "side": side, "entry": entry_c, "score": score or 0, "stake": stake,
+                "contracts": contracts, "fee": fee_cents(contracts, entry_c), "link": link,
+                "new": True})
+            decision[aid] = "bet"
+    settle_until(None)
 
     equity = cash + open_cost()
     n = wins + losses
-    # true strategy win rate over ALL settled alerts, regardless of funding
-    sig = [r for r in rows if r[10] in ("WIN", "LOSS")]
-    sig_w = sum(1 for r in sig if r[10] == "WIN")
+    # measured over ALL settled alerts, whether or not the account could afford them
+    sig = measure([(r[6], r[10] == "WIN") for r in rows if r[10] in ("WIN", "LOSS") and r[6]])
+    by_type = defaultdict(list)
+    for r in rows:
+        if r[10] in ("WIN", "LOSS") and r[6] and r[1] >= RISK_TS:
+            by_type[r[12] or "Other"].append((r[6], r[10] == "WIN"))
+    fresh = measure([x for v in by_type.values() for x in v])
 
     return {
         "stats": {
@@ -175,14 +279,29 @@ def build(starting_cents=None, label=None):
             "return_pct": (equity - start) / start,
             "trades": n, "wins": wins, "losses": losses,
             "win_rate": (wins / n) if n else 0,
-            "signal_n": len(sig), "signal_wins": sig_w,
-            "signal_rate": (sig_w / len(sig)) if sig else 0,
+            "signal_n": sig["n"], "signal_wins": sig["wins"],
+            "signal_rate": sig["won"], "signal": sig, "fresh": fresh,
             "open": len(open_pos), "open_exposure": open_cost(),
             "peak": peak, "max_dd": max_dd, "skipped_cap": skipped_cap,
             "total_alerts": len(rows),
+            "new_pnl": new_pnl, "new_open": sum(1 for p in open_pos if p["new"]),
+            "new_settled": sum(1 for c in closed if c["new"]), "stopped": stopped,
+            "stop_at": STOP_LOSS_PCT * at_cutoff,
+            "by_type": {k: measure(v) for k, v in by_type.items()},
+            "no_bet": Counter(v for v in decision.values() if v != "bet"),
         },
-        "closed": closed, "open": open_pos, "curve": curve,
+        "closed": closed, "open": open_pos, "curve": curve, "decision": decision,
     }
+
+
+def decision_text(alert_id):
+    """What the paper account did with this alert, for the Telegram message."""
+    d = build(load_accounts()[0].get("paper_bankroll_cents"))
+    why = d["decision"][alert_id]
+    if why == "bet":
+        rec = next(p for p in d["open"] if p["id"] == alert_id)
+        return "bet {} on this".format(fmt(rec["stake"]))
+    return "no bet, " + why
 
 
 def report(starting_cents=None, label=None):
@@ -194,8 +313,12 @@ def report(starting_cents=None, label=None):
     print("  Account value   : {}  (cash {} + open {})".format(
         fmt(s["equity"]), fmt(s["cash"]), fmt(s["open_exposure"])))
     print("  Return          : {:+.1f}%".format(s["return_pct"] * 100))
-    print("  Signal win rate : {:.1%}  ({}/{} settled alerts)  <- true edge".format(
-        s["signal_rate"], s["signal_wins"], s["signal_n"]))
+    for name, m in (("All alerts      ", s["signal"]), ("Since new rules ", s["fresh"])):
+        print("  {}: won {:.1%}, needed {:.1%} to break even  ({} settled, {:+.1%} per bet)".format(
+            name, m["won"], m["needed"], m["n"], m["roi"]))
+    print("  New-rule bets   : {} settled ({}), {} open{}".format(
+        s["new_settled"], fmt(s["new_pnl"]), s["new_open"],
+        "  ** STOPPED {} **".format(s["stopped"][:16]) if s["stopped"] else ""))
     print("  Account trades  : {}  ({}W/{}L, {:.1%})".format(
         s["trades"], s["wins"], s["losses"], s["win_rate"]))
     print("  Open positions  : {}  ({})".format(s["open"], fmt(s["open_exposure"])))
@@ -264,7 +387,17 @@ def render(d):
     if not open_html:
         open_html = '<tr><td colspan="6" class="muted">No open positions.</td></tr>'
 
-    tiers = " · ".join("{}+→{:.0f}%".format(th, p * 100) for th, p in SIZING if th)
+    def verdict(m):
+        if not m["n"]:
+            return "no settled bets yet"
+        return "won {:.1f}%, needed {:.1f}% to break even ({} settled, {:+.1f}% per bet)".format(
+            m["won"] * 100, m["needed"] * 100, m["n"], m["roi"] * 100)
+
+    status = ("\U0001F6D1 Stopped on {}: these bets lost {}".format(
+        s["stopped"][:10], fmt(s["stop_at"])) if s["stopped"] else "\u2705 Betting")
+    types = "".join('<tr><td class="dim">&nbsp;&nbsp;{}</td><td class="r">{}</td></tr>'.format(
+        esc(k), verdict(m)) for k, m in sorted(s["by_type"].items(), key=lambda x: -x[1]["n"]))
+    no_bet = " &middot; ".join("{} {}".format(n, esc(w)) for w, n in s["no_bet"].most_common()) or "none"
 
     return """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -289,6 +422,8 @@ th{{color:#8b949e;font-weight:500;font-size:10.5px;text-transform:uppercase}}
 td.r,th.r{{text-align:right;font-variant-numeric:tabular-nums}}
 td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
 .muted{{color:#6e7681;text-align:center;padding:16px}}
+.dim{{color:#8b949e}}
+.wrap td{{white-space:normal}}
 .legend{{color:#8b949e;font-size:11.5px;margin-top:10px;line-height:1.6}}
 .warn{{background:#2d2212;border:1px solid #6b4d1a;color:#e0b968;border-radius:8px;
  padding:10px 12px;font-size:12px;margin-bottom:16px;line-height:1.5}}
@@ -297,7 +432,7 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
 </style></head><body>
 <h1>\U0001F4C8 Kalshi Paper Trader</h1>
 <div class="sub">Simulated account · funded {start} · <b>Kalshi only</b> ·
- sized by confidence · settles on real Kalshi outcomes ·
+ small flat bets · settles on real Kalshi outcomes ·
  <span class="muted">updated {now:%Y-%m-%d %H:%M UTC}</span></div>
 
 <div class="warn"><b>Paper money.</b> No real funds are at risk. This is a live
@@ -309,8 +444,8 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
  <div class="card"><div class="label">Account Value</div><div class="value">{equity}</div></div>
  <div class="card"><div class="label">Return</div><div class="value" style="color:{col}">{sign}{ret:.1f}%</div></div>
  <div class="card"><div class="label">Cash Free</div><div class="value">{cash}</div></div>
- <div class="card"><div class="label">Signal Win Rate</div>
-   <div class="value">{sigrate:.1f}%<span> ({sigw}/{sign_n})</span></div></div>
+ <div class="card"><div class="label">Won vs Needed</div>
+   <div class="value">{sigrate:.1f}%<span> / {needed:.1f}%</span></div></div>
  <div class="card"><div class="label">Account Trades</div>
    <div class="value">{trades}<span> ({w}W/{l}L)</span></div></div>
  <div class="card"><div class="label">Max Drawdown</div>
@@ -319,11 +454,22 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
    <div class="value">{openexp}<span> ({openn})</span></div></div>
 </div>
 
+<div class="panel"><h2>New Rules Since {cutoff}</h2>
+<table class="wrap">
+<tr><td>Status</td><td class="r">{status}</td></tr>
+<tr><td>Alerts since the new rules</td><td class="r">{fresh}</td></tr>
+{types}
+<tr><td>Profit from new-rule bets</td><td class="r">{newpnl} <span class="dim">({newset} settled, {newopen} open)</span></td></tr>
+<tr><td>Every alert since the start</td><td class="r">{allsig}</td></tr>
+</table>
+<div class="legend">{stake:.0f}% of the account per bet &nbsp;|&nbsp; at most {deployed:.0f}% in open bets &nbsp;|&nbsp;
+ at most {famcap:.0f}% on bets that move together &nbsp;|&nbsp; stops if these bets lose {stoploss:.0f}% of the account &nbsp;|&nbsp;
+ alerts without a bet: {nobet}</div></div>
+
 <div class="panel"><h2>Equity Curve &mdash; {start} → {equity}</h2>
 {curve}
-<div class="legend">Sizing: {newpct:.0f}% of account per bet from {cutoff} (before: {oldpct:.1f}%, capped at {maxstake}) &nbsp;|&nbsp;
- per-event cap {evcap:.0f}% of account &nbsp;|&nbsp; Kalshi fees on &nbsp;|&nbsp;
- filters: no sports, no auto-generated, no 15-min direction markets</div></div>
+<div class="legend">Bet size: {stake:.0f}% of the account since {cutoff}, {newpct:.0f}% from {oldcutoff}, {oldpct:.1f}% before that &nbsp;|&nbsp;
+ Kalshi fees on &nbsp;|&nbsp; filters: no sports, no crypto or weather, no 15-min direction markets</div></div>
 
 <div class="panel"><h2>Open Positions ({openn})</h2><div class="tablewrap"><table>
 <tr><th class="hide-sm">Time</th><th>Market</th><th>Side</th>
@@ -338,12 +484,15 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
 </body></html>""".format(
         label=s.get("label","Main"), start=fmt(s["start"]), now=datetime.now(timezone.utc), equity=fmt(s["equity"]),
         col=col, sign=sign, ret=s["return_pct"] * 100, cash=fmt(s["cash"]),
-        sigrate=s["signal_rate"] * 100, sigw=s["signal_wins"], sign_n=s["signal_n"],
+        sigrate=s["signal_rate"] * 100, needed=s["signal"]["needed"] * 100,
         trades=s["trades"], w=s["wins"], l=s["losses"], dd=s["max_dd"] * 100,
         openexp=fmt(s["open_exposure"]), openn=s["open"],
-        curve=svg_curve(d["curve"], start=s["start"]), tiers=tiers, maxstake=fmt(MAX_STAKE_CENTS),
-        newpct=NEW_STAKE_PCT * 100, oldpct=FLAT_STAKE_PCT * 100, cutoff=STAKE_CHANGE_TS[:10],
-        evcap=EVENT_CAP_PCT * 100, open_html=open_html, rows_html=rows_html)
+        curve=svg_curve(d["curve"], start=s["start"]), cutoff=RISK_TS[:10],
+        oldcutoff=STAKE_CHANGE_TS[:10], newpct=NEW_STAKE_PCT * 100, oldpct=FLAT_STAKE_PCT * 100,
+        status=status, fresh=verdict(s["fresh"]), allsig=verdict(s["signal"]),
+        newpnl=fmt(s["new_pnl"]), newset=s["new_settled"], newopen=s["new_open"],
+        stake=RISK_STAKE_PCT * 100, deployed=MAX_DEPLOYED_PCT * 100, famcap=FAMILY_CAP_PCT * 100,
+        stoploss=STOP_LOSS_PCT * 100, types=types, nobet=no_bet, open_html=open_html, rows_html=rows_html)
 
 
 if __name__ == "__main__":

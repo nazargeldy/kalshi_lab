@@ -18,11 +18,14 @@ Guardrails carried over from the previous project's expensive mistakes:
   - longshot penalty (cheap tails lose after fees)
   - daily cap + per-market cooldown
   - >=2 independent anomaly signals required before any alert
+  - feed.py (2026-12-24): reads every trade, not the latest 200 per poll, and
+    loads a market's real history before scoring it
   - rules.py (2026-09-16): no crypto price markets, entry 25-88c, settles
     within 14 days, one position per event with no side flips or 24h re-entry.
     Checked against the DB so a restart cannot forget an open position.
 """
 import argparse
+import heapq
 import os
 import re
 import sqlite3
@@ -36,6 +39,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 from kalshi_client import KalshiClient
 from notifier import notify as send_notification
+import feed
+import paper_trader
 import rules
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,6 +74,8 @@ EVENT_COOLDOWN = 4 * 3600
 SIDE_FLIP_WINDOW = 24 * 3600
 POLL_SEC = 30
 BASELINE_MIN_TRADES = 8
+MAX_SIGNAL_AGE_SEC = 180     # older trades still feed the baseline, but are too late to alert on
+IDLE_DROP_SEC = 24 * 3600    # forget markets with no trades for a day (reloaded if they wake up)
 
 # Categories we never trade. Uses Kalshi's own event category, which is far more
 # reliable than matching ticker substrings.
@@ -148,7 +155,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, ticker TEXT, event_ticker TEXT,
   title TEXT, side TEXT, entry_cents INTEGER, score REAL, reasons TEXT,
-  link TEXT, contracts REAL, result TEXT, settled_ts TEXT, close_ts TEXT
+  link TEXT, contracts REAL, result TEXT, settled_ts TEXT, close_ts TEXT,
+  category TEXT, signal_cents INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_ticker ON alerts(ticker);
 CREATE INDEX IF NOT EXISTS idx_alerts_event ON alerts(event_ticker);
@@ -160,13 +168,30 @@ def db():
     c = sqlite3.connect(DB, timeout=30)
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
-    # close_ts was added 2026-09-16 so the paper trader can enforce the
-    # max-horizon rule; older rows simply have NULL.
+    # Columns added over time; older rows simply have NULL.
+    #   close_ts      2026-09-16  so the paper trader can enforce the max horizon
+    #   category      2026-12-24  Kalshi's category for the series
+    #   signal_cents  2026-12-24  price of the trade that set the alert off
+    #                             (entry_cents is now what a buyer has to pay)
     cols = {r[1] for r in c.execute("PRAGMA table_info(alerts)")}
-    if "close_ts" not in cols:
-        c.execute("ALTER TABLE alerts ADD COLUMN close_ts TEXT")
-        c.commit()
+    for col, typ in (("close_ts", "TEXT"), ("category", "TEXT"), ("signal_cents", "INTEGER")):
+        if col not in cols:
+            c.execute("ALTER TABLE alerts ADD COLUMN {} {}".format(col, typ))
+    c.commit()
     return c
+
+
+def alerts_since(con, iso):
+    return con.execute("SELECT COUNT(*) FROM alerts WHERE ts >= ?", (iso,)).fetchone()[0]
+
+
+def paper_note(alert_id):
+    """What the paper account did with an alert. Never allowed to stop the alert."""
+    try:
+        return paper_trader.decision_text(alert_id)
+    except Exception as e:
+        print("  paper account lookup failed: " + str(e)[:80])
+        return "see dashboard"
 
 
 def prior_event_alerts(con, event):
@@ -211,6 +236,18 @@ def is_direction(ticker, title=""):
 
 def is_trump(t):
     return "TRUMP" in series_of(t).upper()
+
+
+def blocked_by_ticker(series):
+    return (is_junk(series) or is_sports(series) or is_direction(series)
+            or is_weather(series) or is_trump(series) or rules.is_crypto(series)
+            or is_range_ladder(series))
+
+
+def blocked_by_category(series, category, title):
+    if category == "Mentions" and rules.is_earnings_mention(series, title):
+        return False
+    return category in BLOCKED_CATEGORIES
 
 
 _TICKER_DATE = re.compile(r"-(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(?:-|$)")
@@ -443,17 +480,58 @@ class Baselines:
         return (min(raw, 45) if hits < 2 else raw), reasons, hits
 
 
-def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD):
+def quote_cents(m, side):
+    """What a buyer pays for `side` right now, in cents; None if nobody is selling."""
+    try:
+        ask = float(m.get("yes_ask_dollars" if side == "YES" else "no_ask_dollars") or 0)
+    except (TypeError, ValueError):
+        return None
+    return round(ask * 100) if 0 < ask < 1 else None
+
+
+def closes_at(m, em):
+    """Earnings-mention markets: Kalshi leaves close_time months out as a
+    placeholder until the market settles (Alphabet's Oct 29 call showed a Mar
+    2027 close), which tripped the horizon rule on every one. The real date is
+    occurrence_datetime - except when that is a placeholder too (Palo Alto's
+    Nov 18 call showed Feb 2027), so take the earlier of it and the date in the
+    event ticker."""
+    if em:
+        d = earliest_date(m.get("occurrence_datetime"), ticker_date(m.get("event_ticker")))
+        if d:
+            return d
+    return m.get("close_time")
+
+
+def alert_text(m, side, label, entry_c, size, paid, score, hits, reasons, htc, note):
+    heat = "\U0001F525" * (3 if score >= 95 else 2 if score >= 85 else 1)
+    return "\U0001F6A8 " + m["title"][:200], (
+        "{} **Side:** {} ({})  @  **{}¢**\n"
+        "\U0001F4E6 **Order:** {:,.0f} contracts (${:,.0f})\n"
+        "{} **Score:** {:.0f}/100  ({} signals)\n"
+        "⏱️ **Closes:** {}\n"
+        "\U0001F9EA **Paper account:** {}\n\n"
+        "\U0001F4CA **Why flagged:**\n{}\n"
+        "\U0001F4C8 [Paper-trade dashboard]({})"
+    ).format("\U0001F7E2" if side == "YES" else "\U0001F534", side, label, entry_c, size,
+             paid, heat, score, hits, _fmt_close(htc), note,
+             "".join("   • " + r + "\n" for r in reasons), DASHBOARD_URL)
+
+
+def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
     cli = KalshiClient()
     con = db()
     base = Baselines()
-    market_meta = {}
-    seen = set()
-    market_cd = {}
-    event_cd = {}
-    event_side = {}
-    sent_today = 0
+    series = feed.SeriesFilter(cli, con, blocked_by_ticker, blocked_by_category)
+    tape = feed.TradeFeed(cli, series)
+    ready = set()        # markets whose real history is loaded; only these are scored
+    waiting = {}         # markets still to load -> biggest new trade in dollars
+    last_trade = {}
+    never = set()        # markets a title rule rules out for good
+    market_cd, event_cd, event_side = {}, {}, {}
     cap_day = datetime.now(timezone.utc).date()
+    # Counted from the database, so a restart cannot reset the daily cap.
+    sent_today = alerts_since(con, cap_day.isoformat())
 
     print("Kalshi monitor starting (threshold={}, dry_run={})".format(threshold, dry_run))
     print("Kalshi monitor online. Alerts -> SQLite + dashboard + " + str(__import__("notifier").status()))
@@ -466,189 +544,149 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD):
             cap_day = datetime.now(timezone.utc).date()
             sent_today = 0
         try:
-            d = cli.get("/trade-api/v2/markets/trades", {"limit": 200})
-            trades = d.get("trades", [])
+            new = tape.poll()
         except Exception as e:
             print("poll {}: fetch error {}".format(poll, e))
+            if once or (max_polls and poll >= max_polls):
+                break
             time.sleep(POLL_SEC)
             continue
+        if not tape.complete:
+            print("poll {}: more than {} pages of trades, skipped the oldest".format(
+                poll, feed.MAX_PAGES))
 
-        new = [t for t in trades if t.get("trade_id") not in seen]
-        for t in new:
-            seen.add(t.get("trade_id"))
-        if len(seen) > 20000:
-            seen = set(list(seen)[-10000:])
+        for tk, trades in new.items():
+            last_trade[tk] = trades[-1][0]
+            if tk not in ready:
+                waiting[tk] = max(waiting.get(tk, 0), max(c[4] for c in trades))
+        for tk in heapq.nlargest(feed.HISTORY_PER_POLL, waiting, key=waiting.get):
+            try:
+                past = tape.history(tk)
+            except Exception as e:
+                print("poll {}: history error {}".format(poll, e))
+                break
+            for ts, price, size, yes, _ in past:
+                base.add(tk, size, ts, price, yes)
+            ready.add(tk)
+            del waiting[tk]
 
-        fresh = 0
         watch_batch = []
-        for t in reversed(new):
-            tk = t.get("ticker")
-            if (not tk or is_junk(tk) or is_sports(tk) or is_direction(tk)
-                    or is_weather(tk) or is_trump(tk)):
+        # Oldest first across markets; within a market the feed's order is kept.
+        rows = sorted(((c[0], tk) + c[1:] for tk in new if tk in ready for c in new[tk]),
+                      key=lambda r: r[:2])
+        for ts, tk, price, size, yes, paid in rows:
+            base.add(tk, size, ts, price, yes)
+            if WATCH_TERMS and poll > 1 and is_watched(tk, series.meta.get(series_of(tk), ("", ""))[1]):
+                watch_batch.append(({"ticker": tk, "count_fp": size, "yes_price_dollars": price,
+                                     "taker_side": "yes" if yes else "no"}, None))
+            if tk in never or now - ts > MAX_SIGNAL_AGE_SEC:
                 continue
+            score, _, _ = base.score(tk, size, price, None)
+            if score < threshold or now - market_cd.get(tk, 0) < MARKET_COOLDOWN:
+                continue
+
             try:
-                size = float(t.get("count_fp") or 0)
-                price = float(t.get("yes_price_dollars") or 0)
-            except (TypeError, ValueError):
+                m = feed.get(cli, "/trade-api/v2/markets/" + tk).get("market", {})
+            except Exception as e:
+                print("  market lookup failed {}: {}".format(tk, str(e)[:60]))
                 continue
-            if size <= 0 or not (0 < price < 1):
+            title = m["title"] = (m.get("title") or tk).replace("**", "")   # Kalshi marks bold words
+            category = series.category(series_of(tk))
+            em = category == "Mentions" and rules.is_earnings_mention(tk, title)
+            eff_close = closes_at(m, em)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            htc = rules.hours_to_close(eff_close, now_iso)
+            if (is_direction(tk, title) or is_range_ladder(tk, title)
+                    or rules.is_crypto(tk, title) or (htc is not None and htc < 0)):
+                never.add(tk)
                 continue
-            try:
-                ts = datetime.fromisoformat(
-                    t["created_time"].replace("Z", "+00:00")).timestamp()
-            except Exception:
-                ts = now
-            base.add(tk, size, ts, price, t.get("taker_side") == "yes")
-            fresh += 1
-
-            if tk not in market_meta:
-                try:
-                    m = cli.get("/trade-api/v2/markets/" + tk).get("market", {})
-                    ev_tk = m.get("event_ticker")
-                    category = None
-                    if ev_tk:
-                        try:
-                            category = cli.get("/trade-api/v2/events/" + ev_tk)                                           .get("event", {}).get("category")
-                        except Exception:
-                            category = None
-                    market_meta[tk] = {
-                        "title": m.get("title") or tk,
-                        "event": ev_tk,
-                        "close": m.get("close_time"),
-                        "occurrence": m.get("occurrence_datetime"),
-                        "yes_sub": m.get("yes_sub_title"),
-                        "no_sub": m.get("no_sub_title"),
-                        "category": category,
-                    }
-                except Exception:
-                    market_meta[tk] = {"title": tk, "event": None, "close": None,
-                                       "yes_sub": None, "no_sub": None}
-            meta = market_meta[tk]
-            # Poll 1 replays the last 200 trades, which were already pinged
-            # before a restart.
-            if poll > 1 and is_watched(tk, meta.get("title")):
-                watch_batch.append((t, meta))
-
-            # Earnings-mention markets: Kalshi leaves close_time months out as a
-            # placeholder until the market settles (Alphabet's Oct 29 call showed
-            # a Mar 2027 close), which tripped the 14-day rule on every one. The
-            # real date is occurrence_datetime - except when that is a placeholder
-            # too (Palo Alto's Nov 18 call showed Feb 2027), so take the earlier
-            # of it and the date in the event ticker.
-            em = (meta.get("category") == "Mentions"
-                  and rules.is_earnings_mention(tk, meta.get("title")))
-            eff_close = (earliest_date(meta.get("occurrence"), ticker_date(meta.get("event")))
-                         if em else None) or meta.get("close")
-
-            htc = None
-            if eff_close:
-                try:
-                    ct = datetime.fromisoformat(eff_close.replace("Z", "+00:00"))
-                    htc = (ct - datetime.now(timezone.utc)).total_seconds() / 3600.0
-                    if htc < 0:
-                        continue
-                except Exception:
-                    pass
-
-            if is_direction(tk, meta.get("title")):
-                continue
-            if is_range_ladder(tk, meta.get("title")):
-                continue
-            if rules.is_crypto(tk, meta.get("title")):
-                continue
-            if meta.get("category") in BLOCKED_CATEGORIES and not em:
-                continue
-
             score, reasons, hits = base.score(tk, size, price, htc)
-            if score < threshold:
-                continue
-            if now - market_cd.get(tk, 0) < MARKET_COOLDOWN:
-                continue
 
-            ev = meta.get("event") or tk
+            ev = m.get("event_ticker") or tk
             # Each word in an earnings call is its own independent bet, but
             # Kalshi groups ~20 of them under one event. Deduping on the event
             # would allow one word per call, so key them per market instead.
             dk = tk if em else ev
             if now - event_cd.get(dk, 0) < EVENT_COOLDOWN:
-                print("  EVENT-dedup skip: " + meta["title"][:50])
+                print("  EVENT-dedup skip: " + title[:50])
                 market_cd[tk] = now
                 continue
 
-            fl = list(base.flow[tk])
-            side_dir = "YES" if sum(fl) > 0 else "NO"
+            side_dir = "YES" if sum(base.flow[tk]) > 0 else "NO"
             prev = event_side.get(dk)
             if prev and prev != side_dir and now - event_cd.get(dk, 0) < SIDE_FLIP_WINDOW:
-                print("  SIDE-FLIP skip: " + meta["title"][:45])
+                print("  SIDE-FLIP skip: " + title[:45])
                 market_cd[tk] = now
                 continue
 
             if sent_today >= DAILY_CAP:
-                print("  daily cap reached")
+                print("  daily cap reached: " + title[:50])
+                market_cd[tk] = now
                 continue
 
-            entry_c = round(price * 100) if side_dir == "YES" else round((1 - price) * 100)
-            now_iso = datetime.now(timezone.utc).isoformat()
-            why = rules.reject_reason(tk, meta.get("title"), side_dir, entry_c,
-                                      eff_close, now_iso,
-                                      prior_event_alerts(con, dk))
+            signal_c = round(price * 100) if side_dir == "YES" else round((1 - price) * 100)
+            entry_c = quote_cents(m, side_dir)
+            why = (rules.fast_feed_reason(category, htc)
+                   or rules.chase_reason(signal_c, entry_c)
+                   or rules.reject_reason(tk, title, side_dir, entry_c, eff_close, now_iso,
+                                          prior_event_alerts(con, dk)))
             if not why and side_dir == "YES" and not ALLOW_YES:
                 why = "YES side blocked"
             if why:
-                print("  RULE skip ({}): {} {}@{}c".format(why, meta["title"][:40],
-                                                          side_dir, entry_c))
+                print("  RULE skip ({}): {} {}@{}c".format(why, title[:40], side_dir, entry_c))
                 market_cd[tk] = now
                 continue
-            label = (meta.get("yes_sub") or "Yes") if side_dir == "YES" else (meta.get("no_sub") or "No")
+
+            label = (m.get("yes_sub_title") or "Yes") if side_dir == "YES" else (m.get("no_sub_title") or "No")
             link = kalshi_url(series_of(tk), ev)
-            rl = "".join("   • " + r + "\n" for r in reasons)
-
-            side_emoji = "\U0001F7E2" if side_dir == "YES" else "\U0001F534"
-            if score >= 95:
-                heat = "\U0001F525\U0001F525\U0001F525"
-            elif score >= 85:
-                heat = "\U0001F525\U0001F525"
-            else:
-                heat = "\U0001F525"
-
-            title_txt = "\U0001F6A8 " + meta["title"][:200]
-            body_txt = (
-                "{} **Side:** {} ({})  @  **{}¢**\n"
-                "\U0001F4E6 **Size:** {:,.0f} contracts\n"
-                "{} **Score:** {:.0f}/100  ({} signals)\n"
-                "⏱️ **Closes:** {}\n\n"
-                "\U0001F4CA **Why flagged:**\n{}\n"
-                "\U0001F4C8 [Paper-trade dashboard]({})"
-            ).format(side_emoji, side_dir, label, entry_c, size, heat, score, hits,
-                     _fmt_close(htc), rl, DASHBOARD_URL)
-
-            print("ALERT {:.0f} {} {}@{}c  {}".format(score, tk, side_dir, entry_c,
-                                                      meta["title"][:45]))
-            ok = True if dry_run else notify(title_txt, body_txt, link)
-            if ok:
-                sent_today += 1
-                con.execute(
-                    "INSERT INTO alerts (ts,ticker,event_ticker,title,side,entry_cents,"
-                    "score,reasons,link,contracts,close_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (now_iso, tk, dk, meta["title"], side_dir, entry_c, score,
-                     " | ".join(reasons), link, size, eff_close))
+            print("ALERT {:.0f} {} {}@{}c (trade at {}c)  {}".format(
+                score, tk, side_dir, entry_c, signal_c, title[:45]))
+            if not dry_run:
+                alert_id = con.execute(
+                    "INSERT INTO alerts (ts,ticker,event_ticker,title,side,entry_cents,score,"
+                    "reasons,link,contracts,close_ts,category,signal_cents) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (now_iso, tk, dk, title, side_dir, entry_c, score, " | ".join(reasons),
+                     link, size, eff_close, category, signal_c)).lastrowid
                 con.commit()
-                event_cd[dk] = now
-                event_side[dk] = side_dir
-            market_cd[tk] = now
+                notify(*alert_text(m, side_dir, label, entry_c, size, paid, score, hits,
+                                   reasons, htc, paper_note(alert_id)), link=link)
+            sent_today += 1
+            event_cd[dk] = market_cd[tk] = now
+            event_side[dk] = side_dir
 
         if watch_batch:
-            w_title, w_body, w_link = format_watch(watch_batch)
+            metas = {}
+            for t, _ in watch_batch:
+                if t["ticker"] not in metas:
+                    m = feed.get(cli, "/trade-api/v2/markets/" + t["ticker"]).get("market", {})
+                    metas[t["ticker"]] = {"title": m.get("title"), "event": m.get("event_ticker"),
+                                          "occurrence": m.get("occurrence_datetime"),
+                                          "yes_sub": m.get("yes_sub_title")}
+            w_title, w_body, w_link = format_watch([(t, metas[t["ticker"]]) for t, _ in watch_batch])
             print("WATCH " + w_title)
             if not dry_run:
                 notify(w_title, w_body, w_link)
 
         if poll % 10 == 1:
-            print("poll {}: {} new trades | tracking {} markets | alerts today {}/{}".format(
-                poll, fresh, len(base.sizes), sent_today, DAILY_CAP))
-        if once:
+            print("poll {}: {} trades on Kalshi, {} in {} markets we follow | tracking {} markets, "
+                  "{} waiting for history | {:.1f}s | alerts today {}/{}".format(
+                      poll, tape.total, sum(map(len, new.values())), len(new), len(ready),
+                      len(waiting), time.time() - now, sent_today, DAILY_CAP))
+        if poll % 100 == 0:
+            for tk in [k for k, t in last_trade.items() if now - t > IDLE_DROP_SEC]:
+                for d in (base.sizes, base.times, base.prices, base.flow, last_trade, waiting):
+                    d.pop(tk, None)
+                ready.discard(tk)
+                never.discard(tk)
+            for d, keep in ((market_cd, MARKET_COOLDOWN), (event_cd, SIDE_FLIP_WINDOW)):
+                for k in [k for k, t in d.items() if now - t > keep]:
+                    del d[k]
+                    if d is event_cd:
+                        event_side.pop(k, None)
+        if once or (max_polls and poll >= max_polls):
             break
-        time.sleep(POLL_SEC)
+        time.sleep(max(1.0, POLL_SEC - (time.time() - now)))
 
 
 if __name__ == "__main__":
