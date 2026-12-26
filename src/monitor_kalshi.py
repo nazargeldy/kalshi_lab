@@ -20,6 +20,8 @@ Guardrails carried over from the previous project's expensive mistakes:
   - >=2 independent anomaly signals required before any alert
   - feed.py (2026-12-24): reads every trade, not the latest 200 per poll, and
     loads a market's real history before scoring it
+  - calls.py (2026-12-25): a second, separate source of paper bets. It works
+    during earnings calls and never goes through the score below
   - rules.py (2026-09-16): no crypto price markets, entry 25-88c, settles
     within 14 days, one position per event with no side flips or 24h re-entry.
     Checked against the DB so a restart cannot forget an open position.
@@ -39,6 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 from kalshi_client import KalshiClient
 from notifier import notify as send_notification
+import calls
 import feed
 import paper_trader
 import rules
@@ -120,10 +123,10 @@ ALLOW_YES = False
 # Backstop for when the category lookup fails. Series prefixes seen in live alerts.
 WEATHER_PREFIXES = ("KXHIGH", "KXLOW", "KXTEMP", "KXRAIN", "KXSNOW", "KXWIND")
 
-# 2026-10-11: any series with TRUMP in its name is skipped (matched on the
-# series ticker, not the title, so politics markets that merely mention him
-# still alert). Approval-rating series went 1-5 and Trump markets are one
-# correlated bet on a single person.
+# 2026-10-11: no Trump markets, at the owner's request. Approval-rating series
+# went 1-5 and Trump markets are one correlated bet on a single person.
+# 2026-12-25: matched on the title too. Only the series ticker was checked, so
+# "Will Donald Trump make below 5 Truth Social posts" (KXTRUTHSOCIALD) got out.
 
 # Refuse terrible risk/reward. Buying at 98c risks 98c to make 2c -> needs a
 # 98%+ hit rate just to break even. Buying at 3c is a lottery ticket.
@@ -234,8 +237,8 @@ def is_direction(ticker, title=""):
     return any(h in tl for h in DIRECTION_TITLE)
 
 
-def is_trump(t):
-    return "TRUMP" in series_of(t).upper()
+def is_trump(ticker, title=""):
+    return "TRUMP" in (series_of(ticker) + " " + (title or "")).upper()
 
 
 def blocked_by_ticker(series):
@@ -247,7 +250,7 @@ def blocked_by_ticker(series):
 def blocked_by_category(series, category, title):
     if category == "Mentions" and rules.is_earnings_mention(series, title):
         return False
-    return category in BLOCKED_CATEGORIES
+    return category in BLOCKED_CATEGORIES or is_trump(series, title)
 
 
 _TICKER_DATE = re.compile(r"-(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})(?:-|$)")
@@ -518,12 +521,32 @@ def alert_text(m, side, label, entry_c, size, paid, score, hits, reasons, htc, n
              "".join("   • " + r + "\n" for r in reasons), DASHBOARD_URL)
 
 
+def call_desk(cli, con, dry_run):
+    def say(title, body, event):
+        if dry_run:
+            print(title + " | " + body.replace(chr(10), " "))
+        else:
+            notify(title, body + "\n\U0001F4C8 [Paper-trade dashboard]({})".format(DASHBOARD_URL),
+                   link=kalshi_url(series_of(event), event))
+    return calls.CallDesk(cli, sqlite3.connect(":memory:") if dry_run else con, say,
+                          paper_trader.call_terms, paper_trader.call_decisions)
+
+
+def safely(step, *args):
+    """Trouble at the call desk must never stop the alerts."""
+    try:
+        step(*args)
+    except Exception as e:
+        print("call desk, {}: {}: {}".format(step.__name__, type(e).__name__, str(e)[:100]))
+
+
 def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
     cli = KalshiClient()
     con = db()
     base = Baselines()
     series = feed.SeriesFilter(cli, con, blocked_by_ticker, blocked_by_category)
     tape = feed.TradeFeed(cli, series)
+    desk = call_desk(cli, con, dry_run)
     ready = set()        # markets whose real history is loaded; only these are scored
     waiting = {}         # markets still to load -> biggest new trade in dollars
     last_trade = {}
@@ -554,6 +577,7 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
         if not tape.complete:
             print("poll {}: more than {} pages of trades, skipped the oldest".format(
                 poll, feed.MAX_PAGES))
+        safely(desk.fill, tape.prints)
 
         for tk, trades in new.items():
             last_trade[tk] = trades[-1][0]
@@ -567,6 +591,7 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
                 break
             for ts, price, size, yes, _ in past:
                 base.add(tk, size, ts, price, yes)
+            safely(desk.seen, tk, past)
             ready.add(tk)
             del waiting[tk]
 
@@ -576,6 +601,7 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
                       key=lambda r: r[:2])
         for ts, tk, price, size, yes, paid in rows:
             base.add(tk, size, ts, price, yes)
+            safely(desk.seen, tk, ((ts, price),))
             if WATCH_TERMS and poll > 1 and is_watched(tk, series.meta.get(series_of(tk), ("", ""))[1]):
                 watch_batch.append(({"ticker": tk, "count_fp": size, "yes_price_dollars": price,
                                      "taker_side": "yes" if yes else "no"}, None))
@@ -596,7 +622,7 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
             eff_close = closes_at(m, em)
             now_iso = datetime.now(timezone.utc).isoformat()
             htc = rules.hours_to_close(eff_close, now_iso)
-            if (is_direction(tk, title) or is_range_ladder(tk, title)
+            if (is_trump(tk, title) or is_direction(tk, title) or is_range_ladder(tk, title)
                     or rules.is_crypto(tk, title) or (htc is not None and htc < 0)):
                 never.add(tk)
                 continue
@@ -654,6 +680,9 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
             sent_today += 1
             event_cd[dk] = market_cd[tk] = now
             event_side[dk] = side_dir
+
+        safely(desk.quote)
+        safely(desk.report)
 
         if watch_batch:
             metas = {}

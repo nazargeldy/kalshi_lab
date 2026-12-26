@@ -136,6 +136,7 @@ class TradeFeed:
         self.since = start or time.time() - 60
         self.seen = set()          # trade ids inside the previous window
         self.fresh = set()         # trade ids handed over by the latest poll
+        self.prints = {}           # the latest poll again, one row per trade (calls.py)
         self.total = self.pages = 0
         self.complete = True
 
@@ -174,6 +175,7 @@ class TradeFeed:
             if c:
                 out.setdefault(t["ticker"], []).append(c)
         self.fresh = {t.get("trade_id") for t in kept}
+        self.prints = out
         self.since, self.seen = until, ids
         self.total, self.pages, self.complete = total, pages, not cursor
         return {tk: merge(v) for tk, v in out.items()}

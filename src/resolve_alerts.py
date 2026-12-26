@@ -29,14 +29,16 @@ def db():
 def resolve(verbose=True):
     con = db()
     cli = KalshiClient()
-    rows = con.execute(
-        "SELECT id, ticker, side FROM alerts WHERE result IS NULL OR result=''"
-    ).fetchall()
+    # alerts, plus the bets of the earnings-call desk (calls.py)
+    tables = [t for (t,) in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('alerts','call_bets')")]
+    rows = [(t,) + r for t in tables for r in con.execute(
+        "SELECT id, ticker, side FROM {} WHERE result IS NULL OR result=''".format(t)).fetchall()]
     if verbose:
-        print("{} unresolved alerts".format(len(rows)))
+        print("{} unresolved bets".format(len(rows)))
 
     wins = losses = pending = errors = 0
-    for aid, ticker, side in rows:
+    for table, aid, ticker, side in rows:
         try:
             m = cli.get("/trade-api/v2/markets/" + ticker).get("market", {})
         except Exception as e:
@@ -58,7 +60,7 @@ def resolve(verbose=True):
         # We alerted a SIDE. Did that side win?
         won = (side == "YES" and result == "yes") or (side == "NO" and result == "no")
         outcome = "WIN" if won else "LOSS"
-        con.execute("UPDATE alerts SET result=?, settled_ts=? WHERE id=?",
+        con.execute("UPDATE {} SET result=?, settled_ts=? WHERE id=?".format(table),
                     (outcome, datetime.now(timezone.utc).isoformat(), aid))
         con.commit()
         if won:

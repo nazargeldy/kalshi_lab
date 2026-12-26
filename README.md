@@ -4,6 +4,48 @@ Order-flow monitoring, paper trading, and honest backtesting for **Kalshi**
 prediction markets. Live on an Oracle VM as the `kalshi-lab` systemd service,
 alerts via Telegram, paper account published as a GitHub Pages dashboard.
 
+## Status (2026-12-25): a second strategy, on paper, during earnings calls
+
+The alerts only break even (next section), so the account needed something better.
+`src/calls.py` is the first idea here that made money in every period it was tested on.
+
+**Why it works.** While an earnings call is on, people buy YES on words that have not
+been said yet, in a hurry, at whatever is asked. Buying YES at the asking price at
+30-60c during a call won 17% of the time and needed 45% (n=1,683). Somebody is on the
+other side of those trades. Buying NO at the asking price is not the way in: the spread
+is 29c wide and it made -1% (n=661). Leaving up an offer and waiting is.
+
+**The rule**, fixed before the unseen month was opened: from minute 20 to minute 75 after
+the call visibly starts (two words jump to 97c+ within 20 minutes), on words offered at
+30-60c, offer to sell YES 1c below the best offer, about $5 a word, re-priced every 30
+seconds, held to settlement. A fill counts only if a later YES buyer paid at least 1c more
+than our offer.
+
+The live module, replayed on Kalshi's real minute-by-minute quotes, every word of every call:
+
+| period | calls with bets | used | made | per dollar | 95% CI |
+|---|---|---|---|---|---|
+| Nov 2025 - Jun 2026 | 142 | $1,567 | +$397 | +25% | [+17%, +34%] |
+| Jul - Aug 2026 | 69 | $696 | +$83 | +12% | [-3%, +27%] |
+| Sep - Nov 2026 | 78 | $583 | +$61 | +10% | [-5%, +26%] |
+| Nov 26 - Dec 24, unseen | 19 | $118 | +$7 | +6% | [-20%, +30%] |
+| all | 308 | $2,964 | +$548 | +18% | [+12%, +25%] |
+
+**What to expect.** It is shrinking, it mostly runs in earnings season, and it does not
+scale: since September, $10 a word made less in total than $5, and $15 made nothing. At
+the recent pace that is about $60 a quarter on a $504 account. What a replay cannot show
+is how other sellers react to our offers. Next season (from Jan 13) is the real test.
+
+**In the account.** Same account, same brakes (1% a word, 5% a call, half the account at
+most, one stop for everything), measured on its own line on the dashboard. Nothing before
+2026-12-25 changed. Trump markets are now also blocked by title, not only by ticker.
+
+**Also tested on Dec 25, and dropped:** gas and diesel fair value from futures; metals
+ladders priced from futures (+3.8c in the year, -1 to -22c in the unseen month); Polymarket
+prices as a second opinion; how often a company said a word on past calls (the price already
+knows); AI leaderboard updates (the market moves first); a minimum order size for alerts;
+filtering calls by the height of the YES bid.
+
 ## Status (2026-12-24): the monitor was seeing 3% of the market
 
 **The bug.** Every poll asked Kalshi for "the latest 200 trades". The market
@@ -31,8 +73,8 @@ the next price somebody really paid, after fees:
 | Nov 26 - Dec 24, unseen (economics, politics, science/tech only) | 86 | -8.4% | [-32%, +14%] |
 
 Also tried, and not reliable on later data: betting only on some market types,
-resting orders instead of buying, buying NO at 80-97c, earnings-call word base
-rates, a model trained on 450,000 moments, and arbitrage inside events.
+resting orders on the alerts instead of buying, buying NO at 80-97c, earnings-call
+word base rates, a model trained on 450,000 moments, and arbitrage inside events.
 
 **Paper account.** Raising the stake to 5% on Nov 17 was sized for an edge that was
 luck, and cost about half of the loss: the same alerts at the old size end at $773,
@@ -123,6 +165,7 @@ weather markets vs. NWS forecast probabilities. Same validation bar applies.
 ```
 src/monitor_kalshi.py     live monitor: scores, filters, alerts, writes SQLite
 src/feed.py               every trade since the last poll, merged into orders, with market history
+src/calls.py              earnings-call desk: waiting offers during live calls (paper only)
 src/paper_trader.py       $1,000 paper account replayed from the alert table; renders docs/index.html
 src/rules.py              policy v2 entry rules + validation gate, shared by monitor and paper trader
 src/notifier.py           Telegram delivery (bot token only, never a user account)
