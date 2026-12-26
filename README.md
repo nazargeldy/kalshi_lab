@@ -44,7 +44,11 @@ most, one stop for everything), measured on its own line on the dashboard. Nothi
 ladders priced from futures (+3.8c in the year, -1 to -22c in the unseen month); Polymarket
 prices as a second opinion; how often a company said a word on past calls (the price already
 knows); AI leaderboard updates (the market moves first); a minimum order size for alerts;
-filtering calls by the height of the YES bid.
+filtering calls by the height of the YES bid; and AI judgment on earnings words. For that
+one, an AI forecast 450 words of the unseen month from the company and the word alone, before
+seeing any price or result: log-loss 0.62 against the market's 0.49 a day before the call,
+and mixing the two did not beat the market. Other live events (speeches, sports, TV) are no
+way to grow this either: Kalshi went from 168 such events in October to 6 in December.
 
 ## Status (2026-12-24): the monitor was seeing 3% of the market
 
