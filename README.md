@@ -13,7 +13,8 @@ The alerts only break even (next section), so the account needed something bette
 been said yet, in a hurry, at whatever is asked. Buying YES at the asking price at
 30-60c during a call won 17% of the time and needed 45% (n=1,683). Somebody is on the
 other side of those trades. Buying NO at the asking price is not the way in: the spread
-is 29c wide and it made -1% (n=661). Leaving up an offer and waiting is.
+is 29c wide, and it made -1% a bet over the year (n=661) and -35% since September.
+Leaving up an offer and waiting is.
 
 **The rule**, fixed before the unseen month was opened: from minute 20 to minute 75 after
 the call visibly starts (two words jump to 97c+ within 20 minutes), on words offered at
@@ -34,7 +35,8 @@ The live module, replayed on Kalshi's real minute-by-minute quotes, every word o
 **What to expect.** It is shrinking, it mostly runs in earnings season, and it does not
 scale: since September, $10 a word made less in total than $5, and $15 made nothing. At
 the recent pace that is about $60 a quarter on a $504 account. What a replay cannot show
-is how other sellers react to our offers. Next season (from Jan 13) is the real test.
+is how other sellers react to our offers. The next calls are the real test: three small
+ones from Jan 5, then the season from Jan 13, 59 listed through January 31.
 
 **In the account.** Same account, same brakes (1% a word, 5% a call, half the account at
 most, one stop for everything), measured on its own line on the dashboard. Nothing before

@@ -19,8 +19,8 @@ This very code, replayed on the real Kalshi quotes of every call with $5 a word
   Nov 26 - Dec 24        19 calls    +6%  [-20%, +30%]   rule fixed before looking
   all                   308 calls   +18%  [+12%, +25%]   $2,964 used, $548 made
 So it is real but shrinking, and small: since September $10 a word made less in
-total than $5, and $15 made nothing. Buying NO at the asking price made nothing
-either (n=661, -1%); the spread is 29c wide.
+total than $5, and $15 made nothing. Buying NO at the asking price is no way in: the
+spread is 29c wide, and it made -1% a bet over the year (n=661), -35% since September.
 
 A fill only counts when a later YES buyer paid at least 1c MORE than our offer:
 Kalshi fills the best price first, so ours would have gone before the one that
@@ -228,8 +228,8 @@ class CallDesk:
             "\U0001F4DE {} earnings call is on".format(company),
             "Words not said yet that look overpriced:\n{}\n\n"
             "\U0001F9EA **Paper account:** {}\n"
-            "These are waiting offers, moved with the market until the call ends. Buying at the "
-            "asking price instead has only broken even.".format(
+            "These are waiting offers, moved with the market until the call ends. Buying NO at "
+            "the asking price is a different bet: since September it has lost money.".format(
                 "\n".join("   \U0001F534 “{}”: offering to buy **NO at {:.0f}¢**".format(
                     self.info[tk][1], 100 * (1 - x)) for x, tk in up),
                 "only watching, " + refusal if refusal else "up to ${:.2f} a word".format(stake)), ev)
