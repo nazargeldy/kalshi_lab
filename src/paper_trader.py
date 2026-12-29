@@ -333,7 +333,8 @@ def build(starting_cents=None, label=None):
     return {
         "stats": {
             "equity": equity, "cash": cash, "start": start,
-            "worth": cash + sum(p["worth"] for p in open_pos),
+            # the entry fee of an open bet is only booked when it settles, so take it off here
+            "worth": cash + sum(p["worth"] - p["fee"] for p in open_pos),
             "label": label or "Main",
             "return_pct": (equity - start) / start,
             "trades": n, "wins": wins, "losses": losses,
@@ -528,7 +529,7 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
 
 <div class="cards">
  <div class="card"><div class="label">Account Value</div><div class="value">{worth}</div>
-   <div class="legend" style="margin-top:4px">if sold now &middot; {equity} at what was paid</div></div>
+   <div class="legend" style="margin-top:4px">at today's prices &middot; {equity} at what was paid</div></div>
  <div class="card"><div class="label">Return</div><div class="value" style="color:{col}">{sign}{ret:.1f}%</div>
    <div class="legend" style="margin-top:4px">{retpaid:+.1f}% at what was paid</div></div>
  <div class="card"><div class="label">Cash Free</div><div class="value">{cash}</div></div>

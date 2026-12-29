@@ -60,11 +60,16 @@ def resolve(verbose=True):
         # Only settled markets have a usable result.
         if result not in ("yes", "no") or status not in ("finalized", "settled", "closed"):
             pending += 1
-            if m.get("yes_bid_dollars") is not None and m.get("yes_ask_dollars") is not None:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if status == "active" and m.get("yes_bid_dollars") and m.get("yes_ask_dollars"):
                 con.execute("INSERT OR REPLACE INTO marks VALUES (?,?,?,?)",
-                            (ticker, float(m["yes_bid_dollars"]), float(m["yes_ask_dollars"]),
-                             datetime.now(timezone.utc).isoformat()))
-                con.commit()
+                            (ticker, float(m["yes_bid_dollars"]), float(m["yes_ask_dollars"]), now_iso))
+            elif result in ("yes", "no"):      # decided, only the payment is still to come
+                v = float(result == "yes")
+                con.execute("INSERT OR REPLACE INTO marks VALUES (?,?,?,?)", (ticker, v, v, now_iso))
+            else:                              # closed: Kalshi shows an empty book as 0 / 1, which would
+                con.execute("UPDATE marks SET ts=? WHERE ticker=?", (now_iso, ticker))   # price every bet at $0
+            con.commit()
             time.sleep(0.15)
             continue
 
