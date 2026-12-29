@@ -19,10 +19,16 @@ from kalshi_client import KalshiClient
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(ROOT, "data", "kalshi_alerts.db")
 
+# Latest quote of every market we still wait for, so the dashboard can show what an
+# open bet would fetch today and not only what was paid for it.
+MARKS = """CREATE TABLE IF NOT EXISTS marks (
+  ticker TEXT PRIMARY KEY, yes_bid REAL, yes_ask REAL, ts TEXT)"""
+
 
 def db():
     c = sqlite3.connect(DB, timeout=30)
     c.execute("PRAGMA journal_mode=WAL")
+    c.execute(MARKS)
     return c
 
 
@@ -54,6 +60,11 @@ def resolve(verbose=True):
         # Only settled markets have a usable result.
         if result not in ("yes", "no") or status not in ("finalized", "settled", "closed"):
             pending += 1
+            if m.get("yes_bid_dollars") is not None and m.get("yes_ask_dollars") is not None:
+                con.execute("INSERT OR REPLACE INTO marks VALUES (?,?,?,?)",
+                            (ticker, float(m["yes_bid_dollars"]), float(m["yes_ask_dollars"]),
+                             datetime.now(timezone.utc).isoformat()))
+                con.commit()
             time.sleep(0.15)
             continue
 

@@ -28,7 +28,7 @@ import os
 import sqlite3
 import sys
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rules
@@ -165,6 +165,15 @@ def measure_calls(bets):
             "roi": sum(100 * w["n"] for w in wins) / used - 1, "used": used}
 
 
+def load_marks(con, max_age_hours=3):
+    """{ticker: (yes_bid, yes_ask)} as last seen by resolve_alerts.py, if recent."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='marks'").fetchone():
+        return {}
+    oldest = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+    return {t: (b, a) for t, b, a in con.execute(
+        "SELECT ticker, yes_bid, yes_ask FROM marks WHERE ts >= ?", (oldest,))}
+
+
 def build(starting_cents=None, label=None):
     con = sqlite3.connect(DB, timeout=30)
     cols = {r[1] for r in con.execute("PRAGMA table_info(alerts)")}
@@ -173,6 +182,7 @@ def build(starting_cents=None, label=None):
         "reasons, link, result, settled_ts, {} FROM alerts ORDER BY ts ASC".format(
             "category" if "category" in cols else "NULL")).fetchall()
     call_bets = load_call_bets(con)
+    marks = load_marks(con)
     con.close()
 
     start = starting_cents or STARTING_CENTS
@@ -305,6 +315,12 @@ def build(starting_cents=None, label=None):
     settle_until(None)
 
     equity = cash + open_cost()
+    # What someone would pay for the open bets right now. Only shown, never used to
+    # decide or size a bet. Without a recent quote a bet counts at what was paid.
+    for p in open_pos:
+        quote = marks.get(p["ticker"])
+        p["now"] = None if not quote else round(100 * (quote[0] if p["side"] == "YES" else 1 - quote[1]), 1)
+        p["worth"] = p["stake"] if p["now"] is None else round(p["contracts"] * p["now"])
     n = wins + losses
     # measured over ALL settled alerts, whether or not the account could afford them
     sig = measure([(r[6], r[10] == "WIN") for r in rows if r[10] in ("WIN", "LOSS") and r[6]])
@@ -317,6 +333,7 @@ def build(starting_cents=None, label=None):
     return {
         "stats": {
             "equity": equity, "cash": cash, "start": start,
+            "worth": cash + sum(p["worth"] for p in open_pos),
             "label": label or "Main",
             "return_pct": (equity - start) / start,
             "trades": n, "wins": wins, "losses": losses,
@@ -366,9 +383,10 @@ def report(starting_cents=None, label=None):
     print("Kalshi Paper Trader [{}]  ({:%Y-%m-%d %H:%M UTC})".format(
         s.get("label", "Main"), datetime.now(timezone.utc)))
     print("  Start           : " + fmt(s["start"]))
-    print("  Account value   : {}  (cash {} + open {})".format(
-        fmt(s["equity"]), fmt(s["cash"]), fmt(s["open_exposure"])))
-    print("  Return          : {:+.1f}%".format(s["return_pct"] * 100))
+    print("  Account value   : {} at today's prices, {} with open bets at what was paid".format(
+        fmt(s["worth"]), fmt(s["equity"])))
+    print("  Return          : {:+.1f}% at today's prices, {:+.1f}% at what was paid".format(
+        (s["worth"] / s["start"] - 1) * 100, s["return_pct"] * 100))
     for name, m in (("All alerts      ", s["signal"]), ("Since new rules ", s["fresh"])):
         print("  {}: won {:.1%}, needed {:.1%} to break even  ({} settled, {:+.1%} per bet)".format(
             name, m["won"], m["needed"], m["n"], m["roi"]))
@@ -414,8 +432,9 @@ def svg_curve(curve, w=920, h=220, start=None):
 
 def render(d):
     s = d["stats"]
-    col = "#2ecc71" if s["return_pct"] >= 0 else "#e74c3c"
-    sign = "+" if s["return_pct"] >= 0 else ""
+    ret = s["worth"] / s["start"] - 1
+    col = "#2ecc71" if ret >= 0 else "#e74c3c"
+    sign = "+" if ret >= 0 else ""
 
     def esc(t):
         return (t or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
@@ -442,12 +461,13 @@ def render(d):
     for t in d["open"][:25]:
         open_html += (
             '<tr><td class="hide-sm">{}</td><td class="mkt" title="{}">{}</td>'
-            '<td>{}</td><td class="r hide-sm">{}</td><td class="r hide-sm">{}¢</td>'
-            '<td class="r">{}</td></tr>').format(
-            t["ts"][5:16], esc(t["title"]), esc(t["title"])[:80], t["side"],
-            score_text(t), t["entry"], fmt(t["stake"]))
+            '<td>{}</td><td class="r hide-sm">{}¢</td><td class="r hide-sm">{}</td>'
+            '<td class="r">{}</td><td class="r" style="color:{}">{}</td></tr>').format(
+            t["ts"][5:16], esc(t["title"]), esc(t["title"])[:80], t["side"], t["entry"],
+            "?" if t["now"] is None else "{:.0f}¢".format(t["now"]), fmt(t["stake"]),
+            "#2ecc71" if t["worth"] >= t["stake"] else "#e74c3c", fmt(t["worth"]))
     if not open_html:
-        open_html = '<tr><td colspan="6" class="muted">No open positions.</td></tr>'
+        open_html = '<tr><td colspan="7" class="muted">No open positions.</td></tr>'
 
     def verdict(m):
         if not m["n"]:
@@ -507,8 +527,10 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
  not a track record.</div>
 
 <div class="cards">
- <div class="card"><div class="label">Account Value</div><div class="value">{equity}</div></div>
- <div class="card"><div class="label">Return</div><div class="value" style="color:{col}">{sign}{ret:.1f}%</div></div>
+ <div class="card"><div class="label">Account Value</div><div class="value">{worth}</div>
+   <div class="legend" style="margin-top:4px">if sold now &middot; {equity} at what was paid</div></div>
+ <div class="card"><div class="label">Return</div><div class="value" style="color:{col}">{sign}{ret:.1f}%</div>
+   <div class="legend" style="margin-top:4px">{retpaid:+.1f}% at what was paid</div></div>
  <div class="card"><div class="label">Cash Free</div><div class="value">{cash}</div></div>
  <div class="card"><div class="label">Won vs Needed</div>
    <div class="value">{sigrate:.1f}%<span> / {needed:.1f}%</span></div></div>
@@ -535,12 +557,12 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
 
 <div class="panel"><h2>Equity Curve &mdash; {start} → {equity}</h2>
 {curve}
-<div class="legend">Bet size: {stake:.0f}% of the account since {cutoff}, {newpct:.0f}% from {oldcutoff}, {oldpct:.1f}% before that &nbsp;|&nbsp;
+<div class="legend">Open bets count at what was paid &nbsp;|&nbsp; Bet size: {stake:.0f}% of the account since {cutoff}, {newpct:.0f}% from {oldcutoff}, {oldpct:.1f}% before that &nbsp;|&nbsp;
  Kalshi fees on &nbsp;|&nbsp; filters: no sports, no crypto or weather, no 15-min direction markets</div></div>
 
 <div class="panel"><h2>Open Positions ({openn})</h2><div class="tablewrap"><table>
-<tr><th class="hide-sm">Time</th><th>Market</th><th>Side</th>
-<th class="r hide-sm">Score</th><th class="r hide-sm">Entry</th><th class="r">Stake</th></tr>
+<tr><th class="hide-sm">Time</th><th>Market</th><th>Side</th><th class="r hide-sm">Paid</th>
+<th class="r hide-sm">Now</th><th class="r">Stake</th><th class="r">Worth now</th></tr>
 {open_html}</table></div></div>
 
 <div class="panel"><h2>Settled Trades (last 60)</h2><div class="tablewrap"><table>
@@ -550,7 +572,7 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
 {rows_html}</table></div></div>
 </body></html>""".format(
         label=s.get("label","Main"), start=fmt(s["start"]), now=datetime.now(timezone.utc), equity=fmt(s["equity"]),
-        col=col, sign=sign, ret=s["return_pct"] * 100, cash=fmt(s["cash"]),
+        col=col, sign=sign, ret=ret * 100, retpaid=s["return_pct"] * 100, worth=fmt(s["worth"]), cash=fmt(s["cash"]),
         sigrate=s["signal_rate"] * 100, needed=s["signal"]["needed"] * 100,
         trades=s["trades"], w=s["wins"], l=s["losses"], dd=s["max_dd"] * 100,
         openexp=fmt(s["open_exposure"]), openn=s["open"],
