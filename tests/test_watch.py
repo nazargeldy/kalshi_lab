@@ -314,6 +314,18 @@ w, con, clk, api, sent, box = make(base() + [mk("KXPANW-27Q2-NGS", "Next-Gen Sec
 poll(w)
 ok("one of its own series counts even when the question leaves the name out", "KXPANW-27Q2-NGS" in w.tickers and len(w.tickers) == 4)
 ok("prices", [watch.cents(x) for x in (0.4, 0.99999999, 1.0, 15.2, 98.9)] == ["0.4¢", "1¢", "1¢", "15¢", "99¢"], [watch.cents(x) for x in (0.4, 0.99999999, 1.0, 15.2, 98.9)])
+# namesakes that Kalshi opens while the watch is running: these go through the name rule
+w, con, clk, api, sent, box = make()
+poll(w)
+for tk, title, answer in (
+        ("KXPALOHOME-31JAN27-GT388", "Will Palo Alto, CA home values be above $3.88 million?", "Above $3.88 million"),
+        ("KXITFWMATCH-27JAN03PANWEI-PAN", "Will Varvara Panshina win the Panshina vs Wei match?", "Varvara Panshina"),
+        ("KXITFWMATCH-27JAN04GOLPANW-PAN", "Will Yashaswini Panwar win the Golovina vs Panwar match?", "Yashaswini Panwar"),
+        ("KXDEAL-27-PANW", "Who will buy a security company this year?", "Palo Alto Networks")):
+    api.m[tk] = mk(tk, title, answer, created=clk.t + 60)
+EV["KXDEAL-27"] = "Who will buy a security company this year?"
+later(w, clk, 3600)
+ok("new home prices and tennis players are left out, the company is found in any series", w.tickers == {X, V, R, "KXDEAL-27-PANW"} and "home" not in str(sent) and "Pan" not in str(sent[1:]).replace("Palo", ""), (w.tickers, sent[1:]))
 print("\n--- how they look ---")
 [print(x[1] + "\n" + x[2] + "\n" + "-" * 40) for x in (FIRST, BET, NEW, RES)]
 print("FAILED: %s" % bad if bad else "ALL PASS")

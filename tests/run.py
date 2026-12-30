@@ -9,15 +9,22 @@ import glob
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+LIMIT = int(os.environ.get("LIMIT", 120))     # seconds for all together; normally about 10
 env = dict(os.environ, SHORT="1", PYTHONIOENCODING="utf-8")
 jobs = [(f, subprocess.Popen([sys.executable, "-W", "ignore", f], cwd=HERE, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
         for f in sorted(glob.glob(os.path.join(HERE, "test_*.py")))]
-bad = 0
+bad, end = 0, time.time() + LIMIT
 for f, job in jobs:
-    lines = job.communicate()[0].decode("utf-8", "replace").splitlines()
+    try:
+        out = job.communicate(timeout=max(1, end - time.time()))[0]
+    except subprocess.TimeoutExpired:
+        job.kill()
+        out = job.communicate()[0] + "\nFAIL not done after {} seconds".format(LIMIT).encode()
+    lines = out.decode("utf-8", "replace").splitlines()
     failed = [x for x in lines if x.startswith("FAIL")]
     passed = sum(x.startswith("PASS") for x in lines)
     ok = job.returncode == 0 and not failed
