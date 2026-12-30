@@ -6,21 +6,25 @@ have not been said yet, in a hurry and at whatever price is asked. The sellers
 on the other side of those trades made money over a year of calls, more so the
 later in the call.
 
-So this desk does not chase prices. On words priced 30-60c, from minute 20 to
-minute 75, it leaves up an offer to sell YES (the same thing as buying NO) 1c
-below the best offer, and waits for one of those buyers to take it. The bet is
-held until Kalshi settles the word.
+So this desk does not chase prices. From minute 20 to minute 75 it leaves up an offer to
+sell YES (the same thing as buying NO) 1c below the best offer, and waits for one of
+those buyers to take it. The bet is held until Kalshi settles the word. It only does so
+while the best bid is at least 15c below the best offer (a tight price is a good price),
+on words priced 30-60c, and with at most half of the word's money on words at 61-90c.
 
-This very code, replayed on the real Kalshi quotes of every call with $5 a word
-(money made per dollar used, 95% range by call):
-  Nov 2025 - Jun 2026   142 calls   +25%  [+17%, +34%]
-  Jul - Aug 2026         69 calls   +12%  [ -3%, +27%]
-  Sep - Nov 2026         78 calls   +10%  [ -5%, +26%]
-  Nov 26 - Dec 24        19 calls    +6%  [-20%, +30%]   rule fixed before looking
-  all                   308 calls   +18%  [+12%, +25%]   $2,964 used, $548 made
-So it is real but shrinking, and small: since September $10 a word made less in
-total than $5, and $15 made nothing. Buying NO at the asking price is no way in: the
-spread is 29c wide, and it made -1% a bet over the year (n=661), -35% since September.
+This very code, replayed on the real Kalshi quotes of every word of every call, $5 a word
+(money made per dollar used, 95% range by call), against the first version (30-60c only,
+whatever the gap):
+                                    this version          first version
+  Nov 2025 - Jul 2026   217 calls   +42%  [+31%, +54%]    +25%  [+17%, +32%]
+  Aug - Nov 25, 2026    174 calls   +19%  [ +4%, +34%]     +8%  [ -4%, +20%]
+  Nov 26 - Dec 24        27 calls    +2%  [-31%, +35%]     +6%  [-22%, +31%]   looked at once, last
+  all but the last      391 calls   +32%  [+23%, +41%]    +19%  [+12%, +26%]   $2,482 used, $804 made
+Expect the lower half of those numbers: the 61-90c part was chosen after a look at
+August-November, and nobody can replay how other sellers answer our offers.
+It is small: since September $10 a word made less in total than $5. Buying NO at the
+asking price is no way in: the spread is 29c wide, and it made -1% a bet over the year
+(n=661), -35% since September.
 
 A fill only counts when a later YES buyer paid at least 1c MORE than our offer:
 Kalshi fills the best price first, so ours would have gone before the one that
@@ -40,6 +44,8 @@ START_GAP_SEC = 1200    # two such words within 20 minutes: the call is on
 NEW_CALL_SEC = 3 * 3600 # two more this long after: the first time was a false alarm (3 of 415 calls)
 FROM_MIN, TO_MIN = 20, 75
 OFFER_LO, OFFER_HI = 0.30, 0.60       # YES prices we are willing to sell at
+HIGH_HI, HIGH_SHARE = 0.90, 0.5       # above that, up to here: at most half of the word's money
+MIN_GAP = 0.15          # only while bid and offer are this far apart: a tight price is a good price
 TICK = 0.01
 REACT_SEC = 2           # an offer only counts once it could really be in the book
 
@@ -72,12 +78,10 @@ def company_of(title):
 
 def offer_price(bid, ask):
     """Our YES selling price for this quote, or None to stay out."""
-    if ask <= 0:
+    if ask <= 0 or round(ask - bid, 2) < MIN_GAP:
         return None
     x = round(ask - TICK, 2)
-    if not OFFER_LO <= x <= OFFER_HI:
-        return None
-    return round(bid + TICK, 2) if x <= bid + 1e-9 else x      # never sell into the bid
+    return x if OFFER_LO <= x <= HIGH_HI else None
 
 
 def dollars(v):
@@ -106,6 +110,7 @@ class CallDesk:
         self.jumps = {}         # call -> when its words were said, in order
         self.offers = {}        # word -> [the latest offer, the one before it] as (up, down, price)
         self.left = {}          # word -> dollars still to fill
+        self.high = {}          # word -> dollars of that which may still go in above OFFER_HI
         self.info = {}          # word -> (company, word as shown on Kalshi)
         # A restart in the middle of a call must not forget it.
         self.start = dict(con.execute(
@@ -156,15 +161,22 @@ class CallDesk:
         single trade since the last poll. Books those that must have hit our offer first."""
         for tk, offers in self.offers.items():
             for ts, price, size, yes, _ in sorted(prints.get(tk, ()), key=lambda r: r[0]):
-                left = self.left[tk]
-                if not yes or left < 0.05:
+                if not yes:
                     continue
                 for up, down, x in offers:
                     if up + REACT_SEC < ts <= (down or ts) and price >= x + TICK - 1e-9:
-                        n = min(left / (1 - x), size)
-                        self.left[tk] = left - n * (1 - x)
+                        room = self._room(tk, x)
+                        if room < 0.05:
+                            break
+                        n = min(room / (1 - x), size)
+                        self.left[tk] -= n * (1 - x)
+                        if x > OFFER_HI:
+                            self.high[tk] -= n * (1 - x)
                         self._book(tk, ts, x, n)
                         break
+
+    def _room(self, tk, x):
+        return min(self.left[tk], self.high[tk]) if x > OFFER_HI else self.left[tk]
 
     def _book(self, tk, ts, x, n):
         company, word = self.info[tk]
@@ -204,13 +216,16 @@ class CallDesk:
                     x = offer_price(dollars(m.get("yes_bid_dollars")), dollars(m.get("yes_ask_dollars")))
                 if x is not None and tk not in self.left:
                     stake = stake or self.terms(tk)[0]
-                    used = self.con.execute("SELECT COALESCE(SUM(stake_cents),0) FROM call_bets "
-                                            "WHERE ticker=?", (tk,)).fetchone()[0] / 100.0
-                    self.left[tk] = stake - used
+                    used, high = self.con.execute(
+                        "SELECT COALESCE(SUM(stake_cents),0), COALESCE(SUM(CASE WHEN no_cents<? "
+                        "THEN stake_cents END),0) FROM call_bets WHERE ticker=?",
+                        (round(100 * (1 - OFFER_HI)), tk)).fetchone()
+                    self.left[tk] = stake - used / 100.0
+                    self.high[tk] = stake * HIGH_SHARE - high / 100.0
                     self.info[tk] = (company_of(m.get("title")) or rules.series_of(tk),
                                      m.get("yes_sub_title") or tk)
                 self._take_down(tk, now)
-                if x is not None and self.left[tk] >= 0.05:
+                if x is not None and self._room(tk, x) >= 0.05:
                     self.offers[tk] = [(now, None, x)] + self.offers.get(tk, [])[:1]
                     up.append((x, tk))
             if up:

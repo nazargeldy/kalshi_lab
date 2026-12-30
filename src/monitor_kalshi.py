@@ -241,15 +241,21 @@ def is_trump(ticker, title=""):
     return "TRUMP" in (series_of(ticker) + " " + (title or "")).upper()
 
 
+# In these categories the letters in a ticker mean nothing: NFLX (Netflix) holds NFL,
+# KXEARNINGSMENTIONBAC holds NBA, KXLOW is Lowe's.
+BUSINESS_CATEGORIES = {"Companies", "Financials", "Economics", "Science and Technology"}
+
+
 def blocked_by_ticker(series):
-    return (is_junk(series) or is_sports(series) or is_direction(series)
-            or is_weather(series) or is_trump(series) or rules.is_crypto(series)
-            or is_range_ladder(series))
+    return (is_junk(series) or is_direction(series) or is_trump(series)
+            or rules.is_crypto(series) or is_range_ladder(series))
 
 
 def blocked_by_category(series, category, title):
     if category == "Mentions" and rules.is_earnings_mention(series, title):
         return False
+    if category not in BUSINESS_CATEGORIES and (is_sports(series) or is_weather(series)):
+        return True
     return category in BLOCKED_CATEGORIES or is_trump(series, title)
 
 
@@ -503,7 +509,11 @@ def closes_at(m, em):
         d = earliest_date(m.get("occurrence_datetime"), ticker_date(m.get("event_ticker")))
         if d:
             return d
-    return m.get("close_time")
+    # On company and home-price markets close_time has become a far deadline (Feb 1 for a
+    # figure due Jan 5). Use Kalshi's expected date when that is earlier and still ahead.
+    d = earliest_date(m.get("close_time"), m.get("expected_expiration_time"))
+    left = rules.hours_to_close(d, datetime.now(timezone.utc).isoformat())
+    return d if left is not None and left > 0 else m.get("close_time")
 
 
 def alert_text(m, side, label, entry_c, size, paid, score, hits, reasons, htc, note):
@@ -658,6 +668,11 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
                                           prior_event_alerts(con, dk)))
             if not why and side_dir == "YES" and not ALLOW_YES:
                 why = "YES side blocked"
+            # The side comes from the net flow of the last orders, so it could point against the
+            # very order that set the alert off. Over a year those alerts lost 5.2% a bet, CI
+            # [-10%, -0%], n=1,703; with the order on the same side +3.3% [-0%, +7%], n=2,975.
+            if not why and yes != (side_dir == "YES"):
+                why = "the order that set it off went the other way"
             if why:
                 print("  RULE skip ({}): {} {}@{}c".format(why, title[:40], side_dir, entry_c))
                 market_cd[tk] = now

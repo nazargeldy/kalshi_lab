@@ -100,6 +100,15 @@ MAX_DEPLOYED_PCT = 0.50
 FAMILY_CAP_PCT = 0.05
 STOP_LOSS_PCT = 0.15
 
+# 2026-12-30: the alerts get no more paper money. Replayed over a year at the price really
+# asked a minute later, even the best kind found (the big order and the alert on the same
+# side, 4-30 days to go) made +2% a bet, CI [-13%, +16%], and the rest lost. So the account
+# bets only on what made money in every period it was tested on: the earnings-call desk.
+# Alerts are still sent and still measured, so a change for the better would show.
+# Bets already open settle normally, and nothing before this moment changes.
+WATCH_TS = "2026-12-30T02:40:00+00:00"
+WATCH_WHY = "only watching: over a year, alerts alone made nothing after costs"
+
 
 def fee_cents(contracts, price_cents):
     if not APPLY_FEES:
@@ -307,12 +316,27 @@ def build(starting_cents=None, label=None):
             stake = round(RISK_STAKE_PCT * (cash + open_cost()))
             contracts = stake / bet["entry"]
             bet.update(stake=stake, contracts=contracts, fee=fee_cents(contracts, bet["entry"]))
-        why = refuse(bet["stake"], bet["ticker"])
+        if bet["score"] is not None and bet["ts"] >= WATCH_TS:
+            why = WATCH_WHY
+        else:
+            why = refuse(bet["stake"], bet["ticker"])
         decision[bet["id"]] = why or "bet"
         if not why:
             cash -= bet["stake"]
             open_pos.append(dict(bet, new=True))
     settle_until(None)
+
+    # The old rules booked a result the moment the bet opened, which drew a peak that never
+    # existed. Same bets and results here, in the order Kalshi really paid them.
+    closed.sort(key=lambda r: outcome[r["id"]][0] or "")
+    value = peak = start
+    max_dd, curve = 0.0, []
+    for rec in closed:
+        value += rec["pnl"]
+        peak = max(peak, value)
+        max_dd = max(max_dd, (peak - value) / peak)
+        rec["equity"] = value
+        curve.append((outcome[rec["id"]][0], value))
 
     equity = cash + open_cost()
     # What someone would pay for the open bets right now. Only shown, never used to
@@ -480,8 +504,10 @@ def render(d):
     call_line = "no settled bets yet" if not c["n"] else (
         "won {:.1f}%, needed {:.1f}% ({} words settled, {:+.1f}% on {} used)".format(
             c["won"] * 100, c["needed"] * 100, c["n"], c["roi"] * 100, fmt(c["used"])))
+    waiting = d["refuse"](round(RISK_STAKE_PCT * s["equity"]), "-")
     status = ("\U0001F6D1 Stopped on {}: these bets lost {}".format(
-        s["stopped"][:10], fmt(s["stop_at"])) if s["stopped"] else "\u2705 Betting")
+        s["stopped"][:10], fmt(s["stop_at"])) if s["stopped"]
+        else "\u23F8 Not betting: " + waiting if waiting else "\u2705 Betting on earnings calls only")
     types = "".join('<tr><td class="dim">&nbsp;&nbsp;{}</td><td class="r">{}</td></tr>'.format(
         esc(k), verdict(m)) for k, m in sorted(s["by_type"].items(), key=lambda x: -x[1]["n"]))
     no_bet = " &middot; ".join("{} {}".format(n, esc(w)) for w, n in s["no_bet"].most_common()) or "none"
@@ -522,10 +548,10 @@ td.mkt{{color:#c9d1d9;max-width:46vw;overflow:hidden;text-overflow:ellipsis}}
  small flat bets · settles on real Kalshi outcomes ·
  <span class="muted">updated {now:%Y-%m-%d %H:%M UTC}</span></div>
 
-<div class="warn"><b>Paper money.</b> No real funds are at risk. This is a live
- forward test to find out whether the alert strategy has an edge on Kalshi &mdash;
- no edge has been validated yet, so treat these numbers as an experiment in progress,
- not a track record.</div>
+<div class="warn"><b>Paper money.</b> No real funds are at risk. Since 2026-12-30 the
+ account bets only on offers left up during earnings calls, the one idea here that made
+ money in a year of replays. The alerts broke even at best, so they are sent and measured
+ but no longer bet on. An experiment in progress, not a track record.</div>
 
 <div class="cards">
  <div class="card"><div class="label">Account Value</div><div class="value">{worth}</div>

@@ -4,6 +4,52 @@ Order-flow monitoring, paper trading, and honest backtesting for **Kalshi**
 prediction markets. Live on an Oracle VM as the `kalshi-lab` systemd service,
 alerts via Telegram, paper account published as a GitHub Pages dashboard.
 
+## Status (2026-12-30): paper money only where a year of replays made money
+
+**Why the account lost half its money.** The alerts are coin flips after costs: they won
+55.7% and needed 57.6%. About 85% of the loss is bet size (10% of the account a bet until
+Dec 24, now 1%), and December was unlucky on top (won 48%, needed 56%).
+
+**What changed, from this date on. Nothing in the past was touched.**
+
+- **Alerts are watched, not bet on.** They are still sent and still measured. The best kind
+  found (a big order and the alert on the same side, 4-30 days to go) looked like +12% a bet
+  at the prices of printed trades. At the price really asked a minute later it is +2%, 95% CI
+  [-13%, +16%].
+- **No more alerts against the very order that set them off.** The side came from the net flow
+  of the last orders, so a big YES buyer could trigger a NO alert. Over a year those lost 5.2%
+  a bet (n=1,703, CI [-10%, -0%]); on the live account 31 of them lost $481.
+- **A better rule for the earnings calls** (`src/calls.py`): only while the best bid is at
+  least 15c below the best offer, and up to half of a word's money at 61-90c.
+
+| replay on real minute quotes, $5 a word | calls | new rule | first rule |
+|---|---|---|---|
+| Nov 2025 - Jul 2026 | 217 | +42% [+31%, +54%] | +25% [+17%, +32%] |
+| Aug - Nov 25, 2026 | 174 | +19% [+4%, +34%] | +8% [-4%, +20%] |
+| Nov 26 - Dec 24, looked at once, last | 27 | +2% [-31%, +35%] | +6% [-22%, +31%] |
+
+  Over the year that is $804 on $2,482 used. The last month was flat for both rules. The
+  61-90c part was chosen after a look at Aug-Nov, so expect the lower half of these ranges.
+- **Five companies were blocked by their own ticker letters**: Netflix (NFLX holds "NFL"),
+  Bank of America, Boeing, Hilton and Coinbase calls never reached the bot. Fixed, with 47
+  other business markets.
+- **Real dates.** Kalshi gives many company markets a far closing date (Feb 1 for a figure
+  due Jan 5), so the 30-day limit dropped them. The expected date is used now: foot traffic,
+  app downloads, card spending and home prices are back.
+- **The page tells the truth**: open bets at today's prices, closed markets never at $0, and
+  the curve in the order Kalshi paid (real peak $1,179.51, not $1,345.65). The status line
+  says when and why the account is not betting.
+
+**A trap worth remembering: never filter on a market's final volume.** It is only known after
+the end, and quiet markets that end with a big volume are the ones where something happened. A
+commodity rule showed +30% a bet with the filter and nothing without it.
+
+**Also tested in the last days of December, and dropped:** commodity price ladders, offers left
+far away from the price, reading weekly AI-usage numbers from public files (the market knows
+them first: -5.0c a contract, n=1,470), forecasting weekly ship transits and airport counts
+(-3c to +2c since August, the market forecasts better), earnings-call offers before the call, after it, in its
+first 20 minutes, or with $10 a word.
+
 ## Status (2026-12-25): a second strategy, on paper, during earnings calls
 
 The alerts only break even (next section), so the account needed something better.

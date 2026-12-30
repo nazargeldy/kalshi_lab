@@ -138,6 +138,7 @@ def chase_reason(signal_c, ask_c):
 # Bets that win and lose together. Capping one event is not enough: six gas-price
 # events in a week are one bet on gas prices.
 FAMILIES = (
+    ("natural gas", ("NATGAS",)),
     ("fuel prices", ("GAS", "DIESEL")),
     ("inflation", ("CPI", "PCE", "PPI", "INFLATION")),
     ("Fed", ("FED", "FOMC", "RATECUT", "RATEHIKE")),
@@ -146,7 +147,10 @@ FAMILIES = (
     ("metals", ("GOLD", "SILVER", "COPPER", "PLATINUM")),
     ("stocks", ("INX", "NASDAQ", "NDX", "SPX", "DJI")),
     ("AI models", ("LLM", "GPT", "CLAUDE", "GEMINI", "GROK", "TOPMODEL", "CODINGMODEL",
-                   "MATHAI", "TECHRANK")),
+                   "MATHAI", "TECHRANK", "ANTHROPIC", "ANTHSHARE", "ARENASCORE", "USAGEAI",
+                   "TOKENUS", "VREQ", "VSPEND")),
+    ("chip laws", ("CHIPEXPORT", "CHIPREVIEW", "CHIPLOCATION", "CHIPBILL")),
+    ("ship transits", ("HORMUZ", "SUEZ", "MANDEB")),
 )
 
 
