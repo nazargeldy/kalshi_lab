@@ -40,15 +40,48 @@ Dec 24, now 1%), and December was unlucky on top (won 48%, needed 56%).
   the curve in the order Kalshi paid (real peak $1,179.51, not $1,345.65). The status line
   says when and why the account is not betting.
 
+**The "insider" bets before the US strike on Cuba (Dec 28), and whether to copy such bets.**
+Kalshi had no market on a US strike, so this bot could not have seen them. They were on
+Polymarket's offshore site, where every account's trades are public: 59 accounts up to a week
+old paid about $16,000 for YES at around 10-15c and made about $111,000. In the same days
+another new account put $18,000 on "US invades Cuba", now worth about a sixth of that.
+
+To see the bets nobody writes about, every purchase of $1,000+ within a day on a long shot (35c
+or less) was read from the news markets that closed between Dec 2025 and Dec 2026 (1,607 had
+one), with each account's opening date:
+
+| accounts up to 7 days old | bets | won | price paid |
+|---|---|---|---|
+| all | 2,839 | 16.3% | 16.4c |
+| war and world politics | 1,749 | 21.9% | 18.3c |
+| AI and tech | 233 | 16.3% | 18.9c |
+| business and economy | 569 | 2.8% | 9.0c |
+
+New accounts are no better informed than the price. Copying the first such bet of each event,
+2c worse, lost 26% per dollar (294 events, 95% CI [-45%, -5%]); two fresh accounts on the same
+side within six hours lost 60% (37 events). The war row is one day: the strikes on Iran of
+Feb 28. At 20c or less, 180 bets paid 5x or more and 1,586 lost everything. So no alert was
+built from it. (Trades: Polymarket's public data API, read-only, no account.)
+
 **A trap worth remembering: never filter on a market's final volume.** It is only known after
 the end, and quiet markets that end with a big volume are the ones where something happened. A
 commodity rule showed +30% a bet with the filter and nothing without it.
 
-**Also tested in the last days of December, and dropped:** commodity price ladders, offers left
-far away from the price, reading weekly AI-usage numbers from public files (the market knows
-them first: -5.0c a contract, n=1,470), forecasting weekly ship transits and airport counts
-(-3c to +2c since August, the market forecasts better), earnings-call offers before the call, after it, in its
-first 20 minutes, or with $10 a word.
+**Also tested in the last days of December, and dropped:**
+
+- *Selling to impatient buyers outside earnings calls.* Once 1,000 contracts have traded and the
+  planned close is at most 7 days away, offer YES 1c under the best offer, but only when that is
+  at least 20c above what the last market seller got within the hour. $5 a market: +31% before
+  August, +24% [0%, +53%] from August to Nov 25, then $1 made on $481 in the month looked at
+  once, and -19% there if one rival always stands 1c in front of us. Worth another look on
+  January's data, not worth paper money yet.
+- *NO on "will it happen by" markets* two weeks to two months before the deadline, AI releases
+  included: +13% to July, -1% since August.
+- *Weekly AI-usage numbers read from public files:* the market knows them first (-5.0c a
+  contract, n=1,470). *Forecasting weekly ship transits and airport counts:* the market
+  forecasts better (-3c to +2c since August).
+- *Commodity price ladders*, *offers left far away from the price*, and for earnings calls:
+  offers before the call, after it, in its first 20 minutes, or with $10 a word.
 
 ## Status (2026-12-25): a second strategy, on paper, during earnings calls
 
