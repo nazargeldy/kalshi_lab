@@ -22,6 +22,8 @@ Guardrails carried over from the previous project's expensive mistakes:
     loads a market's real history before scoring it
   - calls.py (2026-12-25): a second, separate source of paper bets. It works
     during earnings calls and never goes through the score below
+  - watch.py (2026-12-30): everything that happens to one company's markets (Palo
+    Alto Networks), as information. Not scored, not capped, never a paper bet
   - rules.py (2026-09-16): no crypto price markets, entry 25-88c, settles
     within 14 days, one position per event with no side flips or 24h re-entry.
     Checked against the DB so a restart cannot forget an open position.
@@ -45,6 +47,7 @@ import calls
 import feed
 import paper_trader
 import rules
+import watch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(ROOT, "data", "kalshi_alerts.db")
@@ -289,65 +292,6 @@ def earliest_date(*isos):
     return best[1] if best else None
 
 
-# Owner's watchlist: ping on EVERY trade in these markets, regardless of score,
-# rules or DAILY_CAP. Matched on ticker or title, so new series are picked up
-# automatically. Watch pings never touch the alerts table, so they don't open
-# paper positions.
-WATCH_TERMS = ()            # empty = watchlist off; e.g. ("PANW", "PALO ALTO")
-WATCH_BIG_USD = 100          # trades at least this size get a whale marker
-
-
-def is_watched(ticker, title=""):
-    hay = ((ticker or "") + " " + (title or "")).upper()
-    return any(w in hay for w in WATCH_TERMS)
-
-
-def format_watch(batch):
-    """One Telegram message for all watched trades seen in a poll.
-    batch: [(trade, meta), ...] oldest first. Returns (title, body, link)."""
-    by_market = {}
-    for t, meta in batch:
-        by_market.setdefault(t.get("ticker"), (meta, []))[1].append(t)
-
-    first_tk, (first_meta, _) = next(iter(by_market.items()))
-    total_usd, lines = 0.0, []
-    for tk, (meta, trades) in by_market.items():
-        lines.append("\U0001F5E3️ **“{}”**".format(meta.get("yes_sub") or tk))
-        for t in trades:
-            n = float(t.get("count_fp") or 0)
-            yes_p = float(t.get("yes_price_dollars") or 0)
-            if t.get("taker_side") == "yes":
-                icon, side, p = "\U0001F7E2", "YES", yes_p
-            else:
-                icon, side = "\U0001F534", "NO"
-                p = float(t.get("no_price_dollars") or (1 - yes_p))
-            usd = n * p
-            total_usd += usd
-            whale = "  \U0001F40B" if usd >= WATCH_BIG_USD else ""
-            lines.append("{} Bought **{}** · {:,.0f} @ {:.0f}¢ = **${:,.2f}**{}".format(
-                icon, side, n, p * 100, usd, whale))
-        lines.append("   Now ≈ YES {:.0f}¢".format(
-            float(trades[-1].get("yes_price_dollars") or 0) * 100))
-        lines.append("")
-
-    head = ["**" + (first_meta.get("title") or first_tk) + "**"]
-    occ = first_meta.get("occurrence")
-    if occ:
-        try:
-            h = (datetime.fromisoformat(occ.replace("Z", "+00:00"))
-                 - datetime.now(timezone.utc)).total_seconds() / 3600.0
-            head.append("⏱️ Event " + _fmt_close(h) if h > 0 else "⏱️ Event underway / done")
-        except Exception:
-            pass
-    head.append("")
-
-    n_tr = len(batch)
-    title = "\U0001F440 PANW WATCH · {} new trade{} · ${:,.0f}".format(
-        n_tr, "" if n_tr == 1 else "s", total_usd)
-    body = "\n".join(head + lines) + "\n\U0001F552 " + datetime.now(timezone.utc).strftime("%H:%M UTC")
-    return title, body, kalshi_url(series_of(first_tk), first_meta.get("event"))
-
-
 DASHBOARD_URL = os.getenv(
     "PAPER_DASHBOARD_URL", "https://nazargeldy.github.io/kalshi-paper-trader/")
 
@@ -371,13 +315,14 @@ def _fmt_close(hours):
 
 def notify(title, body, link=None):
     """Alert sink: stdout + every configured channel (Telegram / Discord).
-    Uses a Telegram BOT token and a Discord WEBHOOK - never user accounts."""
+    Uses a Telegram BOT token and a Discord WEBHOOK - never user accounts.
+    Returns whether the message went out."""
     print(title + " | " + body.replace(chr(10), " ")[:160])
     try:
-        send_notification(title, body, url=link)
+        return send_notification(title, body, url=link)
     except Exception as e:
         print("notify error: " + str(e)[:100])
-    return True
+        return False
 
 
 class Baselines:
@@ -542,12 +487,22 @@ def call_desk(cli, con, dry_run):
                           paper_trader.call_terms, paper_trader.call_decisions)
 
 
+def company_watch(cli, con, dry_run):
+    def say(title, body):
+        if dry_run:
+            print(title + " | " + body.replace(chr(10), " "))
+            return True
+        return notify(title, body)
+    return watch.Watch(cli, sqlite3.connect(":memory:") if dry_run else con, say,
+                       lambda event: kalshi_url(series_of(event), event))
+
+
 def safely(step, *args):
-    """Trouble at the call desk must never stop the alerts."""
+    """Trouble at the call desk or the company watch must never stop the alerts."""
     try:
         step(*args)
     except Exception as e:
-        print("call desk, {}: {}: {}".format(step.__name__, type(e).__name__, str(e)[:100]))
+        print("{}: {}: {}".format(step.__qualname__, type(e).__name__, str(e)[:100]))
 
 
 def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
@@ -555,7 +510,8 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
     con = db()
     base = Baselines()
     series = feed.SeriesFilter(cli, con, blocked_by_ticker, blocked_by_category)
-    tape = feed.TradeFeed(cli, series)
+    eyes = company_watch(cli, con, dry_run)
+    tape = feed.TradeFeed(cli, series, wanted=eyes.tickers)
     desk = call_desk(cli, con, dry_run)
     ready = set()        # markets whose real history is loaded; only these are scored
     waiting = {}         # markets still to load -> biggest new trade in dollars
@@ -588,6 +544,7 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
             print("poll {}: more than {} pages of trades, skipped the oldest".format(
                 poll, feed.MAX_PAGES))
         safely(desk.fill, tape.prints)
+        safely(eyes.trades, tape.watched)
 
         for tk, trades in new.items():
             last_trade[tk] = trades[-1][0]
@@ -605,16 +562,12 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
             ready.add(tk)
             del waiting[tk]
 
-        watch_batch = []
         # Oldest first across markets; within a market the feed's order is kept.
         rows = sorted(((c[0], tk) + c[1:] for tk in new if tk in ready for c in new[tk]),
                       key=lambda r: r[:2])
         for ts, tk, price, size, yes, paid in rows:
             base.add(tk, size, ts, price, yes)
             safely(desk.seen, tk, ((ts, price),))
-            if WATCH_TERMS and poll > 1 and is_watched(tk, series.meta.get(series_of(tk), ("", ""))[1]):
-                watch_batch.append(({"ticker": tk, "count_fp": size, "yes_price_dollars": price,
-                                     "taker_side": "yes" if yes else "no"}, None))
             if tk in never or now - ts > MAX_SIGNAL_AGE_SEC:
                 continue
             score, _, _ = base.score(tk, size, price, None)
@@ -698,19 +651,8 @@ def run(dry_run=False, once=False, threshold=ALERT_THRESHOLD, max_polls=None):
 
         safely(desk.quote)
         safely(desk.report)
-
-        if watch_batch:
-            metas = {}
-            for t, _ in watch_batch:
-                if t["ticker"] not in metas:
-                    m = feed.get(cli, "/trade-api/v2/markets/" + t["ticker"]).get("market", {})
-                    metas[t["ticker"]] = {"title": m.get("title"), "event": m.get("event_ticker"),
-                                          "occurrence": m.get("occurrence_datetime"),
-                                          "yes_sub": m.get("yes_sub_title")}
-            w_title, w_body, w_link = format_watch([(t, metas[t["ticker"]]) for t, _ in watch_batch])
-            print("WATCH " + w_title)
-            if not dry_run:
-                notify(w_title, w_body, w_link)
+        safely(eyes.check)
+        safely(eyes.tell)
 
         if poll % 10 == 1:
             print("poll {}: {} trades on Kalshi, {} in {} markets we follow | tracking {} markets, "

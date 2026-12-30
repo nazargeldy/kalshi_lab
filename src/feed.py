@@ -65,6 +65,15 @@ def clean(t):
     return ts, price, size, t.get("taker_side") == "yes", t.get("trade_id")
 
 
+def by_market(trades):
+    out = {}
+    for t in trades:
+        c = clean(t)
+        if c:
+            out.setdefault(t["ticker"], []).append(c)
+    return out
+
+
 def merge(fills):
     """[(ts, price, contracts, taker_is_yes, dollars)] with one row per ORDER.
 
@@ -131,8 +140,10 @@ class SeriesFilter:
 
 
 class TradeFeed:
-    def __init__(self, cli, series, start=None):
+    def __init__(self, cli, series, start=None, wanted=()):
         self.cli, self.series = cli, series
+        self.wanted = wanted       # markets to hand over whatever the series filter says (watch.py)
+        self.watched = {}          # their orders in the latest poll
         self.since = start or time.time() - 60
         self.seen = set()          # trade ids inside the previous window
         self.fresh = set()         # trade ids handed over by the latest poll
@@ -146,7 +157,7 @@ class TradeFeed:
         and `since` stays put, so the next poll re-reads the same stretch."""
         until = time.time()
         since = max(self.since - OVERLAP_SEC, until - MAX_GAP_SEC)
-        kept, held, ids = [], [], set()
+        kept, held, watched, ids = [], [], [], set()
         cursor, total, pages = None, 0, 0
         while pages < MAX_PAGES:
             q = {"limit": PAGE, "min_ts": int(since), "max_ts": int(until) + 1}
@@ -157,10 +168,14 @@ class TradeFeed:
             for t in d.get("trades", []):
                 total += 1
                 st = self.series.status(series_of(t.get("ticker")))
-                if st is False:
+                if st is False and t.get("ticker") not in self.wanted:
                     continue
                 ids.add(t.get("trade_id"))
-                if t.get("trade_id") not in self.seen:
+                if t.get("trade_id") in self.seen:
+                    continue
+                if t.get("ticker") in self.wanted:
+                    watched.append(t)
+                if st is not False:
                     (kept if st else held).append(t)
             cursor = d.get("cursor")
             if not cursor:
@@ -169,16 +184,12 @@ class TradeFeed:
             self.series.learn({series_of(t["ticker"]) for t in held})
             kept += [t for t in held if self.series.status(series_of(t["ticker"]))]
 
-        out = {}
-        for t in kept:
-            c = clean(t)
-            if c:
-                out.setdefault(t["ticker"], []).append(c)
         self.fresh = {t.get("trade_id") for t in kept}
-        self.prints = out
+        self.prints = by_market(kept)
+        self.watched = {tk: merge(v) for tk, v in by_market(watched).items()}
         self.since, self.seen = until, ids
         self.total, self.pages, self.complete = total, pages, not cursor
-        return {tk: merge(v) for tk, v in out.items()}
+        return {tk: merge(v) for tk, v in self.prints.items()}
 
     def history(self, ticker):
         """The market's orders before the ones the latest poll handed over, oldest

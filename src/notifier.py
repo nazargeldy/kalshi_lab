@@ -69,10 +69,12 @@ def _send_telegram(title, body, url=None):
     text = "<b>" + _esc(title) + "</b>\n\n" + _md_to_html(body)
     if url:
         text += "\n\n<a href='" + url + "'>Open on Kalshi</a>"
+    if len(text) > 4000:        # at a line end: Telegram refuses a message with half a tag
+        text = text[:3998].rsplit("\n", 1)[0] + "\n…"
     try:
         r = requests.post(
             "https://api.telegram.org/bot" + tok + "/sendMessage",
-            json={"chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
+            json={"chat_id": chat, "text": text, "parse_mode": "HTML",
                   "disable_web_page_preview": True},
             timeout=12)
         if not r.ok:

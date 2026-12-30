@@ -36,6 +36,12 @@ Nov 17 to Dec 24, now 1%), and December was unlucky on top (won 48%, needed 56%)
 - **Real dates.** Kalshi gives many company markets a far closing date (Feb 1 for a figure
   due Jan 5), so the 30-day limit dropped them. The expected date is used now: foot traffic,
   app downloads, card spending and home prices are back.
+- **A watch on Palo Alto Networks** (`src/watch.py`), asked for by the owner: a Telegram message
+  marked with two orange squares for every new market on the company, every bet and every result.
+  Information only, outside the score, the daily cap and the paper account. It looks for the
+  company's name in the question; the first version (Oct 22 - Nov 18) looked for the letters PANW
+  in the ticker, and 23 of its 74 messages were about a tennis match ("...PANWEI"). Replayed on
+  all 2,180 orders since August: every one told, in 222 messages on 41 days, at most 24 a day.
 - **The page tells the truth**: open bets at today's prices, closed markets never at $0, and
   the curve in the order Kalshi paid (real peak $1,179.51, not $1,345.65). The status line
   says when and why the account is not betting.
@@ -251,6 +257,7 @@ weather markets vs. NWS forecast probabilities. Same validation bar applies.
 src/monitor_kalshi.py     live monitor: scores, filters, alerts, writes SQLite
 src/feed.py               every trade since the last poll, merged into orders, with market history
 src/calls.py              earnings-call desk: waiting offers during live calls (paper only)
+src/watch.py              everything that happens to Palo Alto Networks markets, as information
 src/paper_trader.py       $1,000 paper account replayed from the alert table; renders docs/index.html
 src/rules.py              policy v2 entry rules + validation gate, shared by monitor and paper trader
 src/notifier.py           Telegram delivery (bot token only, never a user account)
