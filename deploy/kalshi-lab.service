@@ -1,0 +1,16 @@
+[Unit]
+Description=Kalshi Unusual Flow Monitor (kalshi_lab)
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/kalshi_lab
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/kalshi_alerts/.venv/bin/python /home/ubuntu/kalshi_lab/src/monitor_kalshi.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

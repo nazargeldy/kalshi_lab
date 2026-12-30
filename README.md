@@ -2,7 +2,10 @@
 
 Order-flow monitoring, paper trading, and honest backtesting for **Kalshi**
 prediction markets. Live on an Oracle VM as the `kalshi-lab` systemd service,
-alerts via Telegram, paper account published as a GitHub Pages dashboard.
+alerts via Telegram.
+
+**[The paper account, live](https://nazargeldy.github.io/kalshi-paper-trader/)**: every bet,
+redrawn every 30 minutes. Paper money only.
 
 ## Status (2026-12-30): paper money only where a year of replays made money
 
@@ -38,9 +41,10 @@ Nov 17 to Dec 24, now 1%), and December was unlucky on top (won 48%, needed 56%)
   app downloads, card spending and home prices are back.
 - **A watch on Palo Alto Networks** (`src/watch.py`), asked for by the owner: a Telegram message
   marked with two orange squares for every new market on the company, every bet and every result.
-  Information only, outside the score, the daily cap and the paper account. It looks for the
-  company's name in the question; the first version (Oct 22 - Nov 18) looked for the letters PANW
-  in the ticker, and 23 of its 74 messages were about a tennis match ("...PANWEI"). Replayed on
+  Information only, outside the score, the daily cap and the paper account. It goes by
+  the company's own series and by its name in the question; the first version (Oct 22 - Nov 18)
+  looked for the letters PANW in the ticker, and 23 of its 74 messages were about a tennis match
+  ("...PANWEI"). Replayed on
   all 2,180 orders since August: every one told, in 222 messages on 41 days, at most 24 a day.
 - **The page tells the truth**: open bets at today's prices, closed markets never at $0, and
   the curve in the order Kalshi paid (real peak $1,179.51, not $1,345.65). The status line
@@ -272,6 +276,7 @@ src/maker_backtest.py     maker-side simulation with a strict fill rule + blind 
 src/event_study.py        price path after alert; momentum-confirmation test
 src/bt1y_fetch.py         one year of settled markets and their full trade tapes
 src/bt1y_replay.py        replays that tape through the live scorer and rules
+src/bt1y_report.py        tables from the replay (also bt1y_pockets.py, bt1y_uncapped.py)
 
 src/fetch_history.py      historical market fetch (pre-live research)
 src/fetch_by_series.py    series-driven fetch, skips KXMVE auto-generated junk
@@ -281,10 +286,25 @@ src/backtest.py           SUPERSEDED - dollar-weighted ROI flattered results
 src/validate.py           equal-weighted ROI, Wilson + bootstrap CIs
 src/sweep.py              parameter sweep harness
 
-docs/index.html           paper-trade dashboard (GitHub Pages)
+tests/                    checks of the live code: python tests/run.py
+deploy/                   what the server runs besides src/ (see "On the server")
+requirements.txt          the packages, in the versions the server has
+docs/index.html           an early copy of the account page, August; the live one is linked on top
+START_HERE.md             the prompt this project began with, August
 accounts.json             paper account config (key IDs only, never key material)
 data/                     gitignored: kalshi_alerts.db (alerts + 609k-trade tape), kalshi.db
 ```
+
+## On the server
+
+`/home/ubuntu/kalshi_lab` holds `src/`, `accounts.json`, `deploy/run_cycle.sh` (next to `src/`) and,
+never in git, `.env` (`KALSHI_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH`), the key and `data/`. The Telegram
+token is in `~/.kalshi_keys/telegram.txt`.
+
+- `deploy/kalshi-lab.service` keeps `src/monitor_kalshi.py` running.
+- Cron starts `run_cycle.sh` every 30 minutes: settle what is decided, redraw the account page,
+  push it to the `kalshi-paper-trader` repo.
+- To try a change without sending anything: `python src/monitor_kalshi.py --dry-run --once`.
 
 ## Methodology rules (learned the hard way)
 

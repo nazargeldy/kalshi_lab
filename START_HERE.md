@@ -1,5 +1,8 @@
 # Kalshi Lab — Project Kickoff Prompt
 
+> **Historical.** This is the prompt the project was started with in August 2026, kept as it was.
+> For what runs today and what was found, see [README.md](README.md).
+
 > Paste everything below the line into a fresh Claude Code session started in
 > `C:\Users\geldy\kalshi_lab`.
 
