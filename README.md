@@ -7,8 +7,8 @@ alerts via Telegram, paper account published as a GitHub Pages dashboard.
 ## Status (2026-12-30): paper money only where a year of replays made money
 
 **Why the account lost half its money.** The alerts are coin flips after costs: they won
-55.7% and needed 57.6%. About 85% of the loss is bet size (10% of the account a bet until
-Dec 24, now 1%), and December was unlucky on top (won 48%, needed 56%).
+55.7% and needed 57.6%. About 85% of the loss is bet size (5% of the account a bet from
+Nov 17 to Dec 24, now 1%), and December was unlucky on top (won 48%, needed 56%).
 
 **What changed, from this date on. Nothing in the past was touched.**
 
